@@ -1,0 +1,2074 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@example.invalid>
+Date: Wed, 9 Dec 2026 16:18:41 +0100
+Subject: [PATCH] Add background resource controls, HotA profile, and latest
+ save export
+
+---
+ app/src/main/cpp/winlator/CMakeLists.txt      |   3 +
+ app/src/main/cpp/winlator/src/guest_cpu.c     |  26 ++
+ app/src/main/cpp/winlator/src/pulse_sink.c    |  79 ++++++
+ .../com/winlator/ContainerDetailFragment.java |  40 +++
+ .../java/com/winlator/ContainersFragment.java |   3 +
+ .../java/com/winlator/SettingsFragment.java   |  27 ++
+ .../com/winlator/XServerDisplayActivity.java  | 162 ++++++++---
+ .../com/winlator/alsaserver/ALSAClient.java   |  64 +++--
+ .../ALSAClientConnectionHandler.java          |  22 +-
+ .../com/winlator/container/Container.java     |   3 +
+ .../winlator/container/ContainerManager.java  |   5 +
+ .../winlator/container/DXWrapperPicker.java   |   6 +
+ .../contentdialog/GameSavesDialog.java        | 172 ++++++++++++
+ .../winlator/core/BackgroundGuestPolicy.java  | 255 ++++++++++++++++++
+ .../java/com/winlator/core/Diagnostics.java   |  12 +-
+ .../com/winlator/core/GameSaveTransfer.java   | 170 ++++++++++++
+ .../main/java/com/winlator/core/GuestCpu.java | 169 ++++++++++++
+ .../winlator/services/ForegroundService.java  |   9 +-
+ .../components/ALSAServerComponent.java       |  10 +-
+ .../GuestProgramLauncherComponent.java        |   6 +
+ .../components/PulseAudioComponent.java       |  22 ++
+ .../res/layout/container_detail_fragment.xml  |  18 ++
+ app/src/main/res/layout/game_saves_dialog.xml |  47 ++++
+ app/src/main/res/layout/settings_fragment.xml |  32 +++
+ .../main/res/menu/container_popup_menu.xml    |   1 +
+ app/src/main/res/menu/xserver_menu.xml        |   1 +
+ app/src/main/res/values-ru/strings.xml        |  26 ++
+ app/src/main/res/values/strings.xml           |  26 ++
+ app/src/main/res/xml/file_paths.xml           |   1 +
+ 29 files changed, 1355 insertions(+), 62 deletions(-)
+ create mode 100644 app/src/main/cpp/winlator/src/guest_cpu.c
+ create mode 100644 app/src/main/cpp/winlator/src/pulse_sink.c
+ create mode 100644 app/src/main/java/com/winlator/contentdialog/GameSavesDialog.java
+ create mode 100644 app/src/main/java/com/winlator/core/BackgroundGuestPolicy.java
+ create mode 100644 app/src/main/java/com/winlator/core/GameSaveTransfer.java
+ create mode 100644 app/src/main/java/com/winlator/core/GuestCpu.java
+ create mode 100644 app/src/main/res/layout/game_saves_dialog.xml
+
+diff --git a/app/src/main/cpp/winlator/CMakeLists.txt b/app/src/main/cpp/winlator/CMakeLists.txt
+index b1ba334..613a6ef 100644
+--- a/app/src/main/cpp/winlator/CMakeLists.txt
++++ b/app/src/main/cpp/winlator/CMakeLists.txt
+@@ -10,6 +10,8 @@ add_library(winlator SHARED
+             src/drawable.c
+             src/gpu_image.c
+             src/gpu_helper.c
++            src/guest_cpu.c
++            src/pulse_sink.c
+             src/sysvshared_memory.c
+             src/xconnector_epoll.c
+             src/xinput_stream.c
+@@ -20,6 +22,7 @@ add_library(winlator SHARED
+ 
+ target_link_libraries(winlator
+                       log
++                      dl
+                       android
+                       jnigraphics
+                       EGL
+diff --git a/app/src/main/cpp/winlator/src/guest_cpu.c b/app/src/main/cpp/winlator/src/guest_cpu.c
+new file mode 100644
+index 0000000..4712c1a
+--- /dev/null
++++ b/app/src/main/cpp/winlator/src/guest_cpu.c
+@@ -0,0 +1,26 @@
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++#include <jni.h>
++#include <sched.h>
++#include <stdint.h>
++JNIEXPORT jlong JNICALL Java_com_winlator_core_GuestCpu_getAffinity(JNIEnv *env, jclass type, jint tid) {
++    cpu_set_t set;
++    if (sched_getaffinity(tid, sizeof(set), &set) != 0) return 0;
++    uint64_t mask = 0;
++    for (int i = 0; i < CPU_SETSIZE; i++) {
++        if (!CPU_ISSET(i, &set)) continue;
++        if (i >= 64) return 0;
++        mask |= UINT64_C(1) << i;
++    }
++    return (jlong)mask;
++}
++
++JNIEXPORT jboolean JNICALL Java_com_winlator_core_GuestCpu_setAffinity(JNIEnv *env, jclass type, jint tid, jlong mask) {
++    cpu_set_t set;
++    CPU_ZERO(&set);
++    for (int i = 0; i < 64; i++) {
++        if ((uint64_t)mask & (UINT64_C(1) << i)) CPU_SET(i, &set);
++    }
++    return sched_setaffinity(tid, sizeof(set), &set) == 0;
++}
+diff --git a/app/src/main/cpp/winlator/src/pulse_sink.c b/app/src/main/cpp/winlator/src/pulse_sink.c
+new file mode 100644
+index 0000000..02f6f9f
+--- /dev/null
++++ b/app/src/main/cpp/winlator/src/pulse_sink.c
+@@ -0,0 +1,79 @@
++#include <dlfcn.h>
++#include <jni.h>
++#include <time.h>
++#include <unistd.h>
++
++#define PA_CONTEXT_READY 4
++#define PA_CONTEXT_FAILED 5
++#define PA_CONTEXT_NOAUTOSPAWN 1
++
++typedef struct pa_mainloop pa_mainloop;
++typedef struct pa_mainloop_api pa_mainloop_api;
++typedef struct pa_context pa_context;
++typedef struct pa_operation pa_operation;
++
++static void suspend_done(pa_context *context, int success, void *userdata) {
++    *(int *)userdata = success != 0;
++}
++
++static long elapsed_millis(void) {
++    struct timespec now;
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    return now.tv_sec * 1000L + now.tv_nsec / 1000000L;
++}
++
++JNIEXPORT jboolean JNICALL
++Java_com_winlator_xenvironment_components_PulseAudioComponent_suspendOutput(JNIEnv *env, jclass type,
++        jstring address, jboolean suspend) {
++    void *lib = dlopen("libpulse.so", RTLD_NOW | RTLD_LOCAL);
++    if (!lib) return JNI_FALSE;
++
++    pa_mainloop *(*mainloop_new)(void) = dlsym(lib, "pa_mainloop_new");
++    pa_mainloop_api *(*get_api)(pa_mainloop *) = dlsym(lib, "pa_mainloop_get_api");
++    int (*iterate)(pa_mainloop *, int, int *) = dlsym(lib, "pa_mainloop_iterate");
++    void (*mainloop_free)(pa_mainloop *) = dlsym(lib, "pa_mainloop_free");
++    pa_context *(*context_new)(pa_mainloop_api *, const char *) = dlsym(lib, "pa_context_new");
++    int (*connect_context)(pa_context *, const char *, int, const void *) = dlsym(lib, "pa_context_connect");
++    int (*get_state)(const pa_context *) = dlsym(lib, "pa_context_get_state");
++    void (*disconnect_context)(pa_context *) = dlsym(lib, "pa_context_disconnect");
++    void (*context_unref)(pa_context *) = dlsym(lib, "pa_context_unref");
++    pa_operation *(*suspend_sink)(pa_context *, const char *, int, void (*)(pa_context *, int, void *), void *)
++            = dlsym(lib, "pa_context_suspend_sink_by_name");
++    void (*operation_cancel)(pa_operation *) = dlsym(lib, "pa_operation_cancel");
++    void (*operation_unref)(pa_operation *) = dlsym(lib, "pa_operation_unref");
++
++    int result = -1;
++    if (!mainloop_new || !get_api || !iterate || !mainloop_free || !context_new || !connect_context
++            || !get_state || !disconnect_context || !context_unref || !suspend_sink
++            || !operation_cancel || !operation_unref) goto done;
++
++    const char *server = (*env)->GetStringUTFChars(env, address, NULL);
++    if (!server) goto done;
++    pa_mainloop *loop = mainloop_new();
++    pa_context *context = loop ? context_new(get_api(loop), "Winlator") : NULL;
++    if (context && connect_context(context, server, PA_CONTEXT_NOAUTOSPAWN, NULL) >= 0) {
++        long deadline = elapsed_millis() + 750;
++        pa_operation *operation = NULL;
++        while (result == -1 && elapsed_millis() < deadline) {
++            int state = get_state(context);
++            if (state >= PA_CONTEXT_FAILED) break;
++            if (state == PA_CONTEXT_READY && !operation) {
++                operation = suspend_sink(context, "AAudioSink", suspend, suspend_done, &result);
++                if (!operation) break;
++            }
++            if (iterate(loop, 0, NULL) < 0) break;
++            if (result == -1) usleep(10000);
++        }
++        if (operation) {
++            if (result == -1) operation_cancel(operation);
++            operation_unref(operation);
++        }
++        disconnect_context(context);
++    }
++    if (context) context_unref(context);
++    if (loop) mainloop_free(loop);
++    (*env)->ReleaseStringUTFChars(env, address, server);
++done:
++    dlclose(lib);
++    return result == 1;
++}
+diff --git a/app/src/main/java/com/winlator/ContainerDetailFragment.java b/app/src/main/java/com/winlator/ContainerDetailFragment.java
+index b2bbe31..e33a5ba 100644
+--- a/app/src/main/java/com/winlator/ContainerDetailFragment.java
++++ b/app/src/main/java/com/winlator/ContainerDetailFragment.java
+@@ -32,6 +32,7 @@ import androidx.preference.PreferenceManager;
+ 
+ import com.winlator.box64.Box64Preset;
+ import com.winlator.box64.Box64PresetManager;
++import com.winlator.container.AudioDrivers;
+ import com.winlator.container.Container;
+ import com.winlator.container.ContainerManager;
+ import com.winlator.container.Drive;
+@@ -177,6 +178,37 @@ public class ContainerDetailFragment extends Fragment {
+         createWinComponentsTab(view, isEditMode() ? container.getWinComponents() : Container.DEFAULT_WINCOMPONENTS);
+         createDrivesTab(view);
+ 
++        android.widget.CheckBox cbGdiOnly = view.findViewById(R.id.CBHotAGdiOnly);
++        android.widget.CheckBox cbDynacache = view.findViewById(R.id.CBHotADynacache);
++        if (isEditMode()) {
++            cbGdiOnly.setChecked("true".equals(container.getExtra(Container.HOTA_GDI_ONLY)));
++            cbDynacache.setChecked("true".equals(container.getExtra(Container.HOTA_DYNACACHE)));
++        }
++        View profile = view.findViewById(R.id.BTHotAProfile);
++        profile.setVisibility(isEditMode() ? View.GONE : View.VISIBLE);
++        profile.setOnClickListener(v -> new androidx.appcompat.app.AlertDialog.Builder(context)
++                .setTitle(R.string.hota_profile_resolution)
++                .setItems(new String[]{"800×600", "1024×768"}, (dialog, selected) -> {
++                    Spinner sizes = view.findViewById(R.id.SScreenSize);
++                    AppUtils.setSpinnerSelectionFromIdentifier(sizes, selected == 0 ? "800x600" : "1024x768");
++                    dxwrapperPicker.selectWineD3DGdi();
++                    AppUtils.setSpinnerSelectionFromIdentifier(sAudioDriver, AudioDrivers.ALSA);
++                    sStartupSelection.setSelection(Container.STARTUP_SELECTION_AGGRESSIVE);
++                    Box64PresetManager.loadSpinner(sBox64Preset, Box64Preset.STABILITY);
++                    String cores = com.winlator.core.GuestCpu.preferredCores(cpuListView.getNumProcessors());
++                    cpuListView.setCheckedCPUList(cores);
++                    cpuListViewWoW64.setCheckedCPUList(cores);
++                    ViewGroup components = view.findViewById(R.id.LLTabWinComponents);
++                    ArrayList<View> options = new ArrayList<>();
++                    AppUtils.findViewsWithClass(components, Spinner.class, options);
++                    for (View option : options) {
++                        String name = String.valueOf(option.getTag());
++                        if (name.equals("direct3d") || name.equals("directmusic") || name.equals("xaudio")
++                                || name.equals("wmdecoder")) ((Spinner)option).setSelection(0, false);
++                    }
++                    cbGdiOnly.setChecked(true);
++                }).setNegativeButton(android.R.string.cancel, null).show());
++
+         AppUtils.setupTabLayout(view, R.id.TabLayout, (tabResId) -> {
+             if (tabResId == R.id.LLTabAdvanced) if ((byte)sWinVersion.getTag() == -1) WinVersions.loadSpinner(container, sWinVersion);
+         }, R.id.LLTabWineConfiguration, R.id.LLTabWinComponents, R.id.LLTabEnvVars, R.id.LLTabDrives, R.id.LLTabAdvanced);
+@@ -219,6 +251,8 @@ public class ContainerDetailFragment extends Fragment {
+                     container.setStartupSelection(startupSelection);
+                     container.setBox64Preset(box64Preset);
+                     container.setDesktopTheme(desktopTheme);
++                    container.putExtra(Container.HOTA_GDI_ONLY, cbGdiOnly.isChecked() ? "true" : null);
++                    container.putExtra(Container.HOTA_DYNACACHE, cbDynacache.isChecked() ? "true" : null);
+                     container.saveData();
+ 
+                     saveWineRegistryKeys(view);
+@@ -247,6 +281,12 @@ public class ContainerDetailFragment extends Fragment {
+                     data.put("startupSelection", startupSelection);
+                     data.put("box64Preset", box64Preset);
+                     data.put("desktopTheme", desktopTheme);
++                    if (cbGdiOnly.isChecked() || cbDynacache.isChecked()) {
++                        JSONObject extras = new JSONObject();
++                        extras.put(Container.HOTA_GDI_ONLY, String.valueOf(cbGdiOnly.isChecked()));
++                        extras.put(Container.HOTA_DYNACACHE, String.valueOf(cbDynacache.isChecked()));
++                        data.put("extraData", extras);
++                    }
+ 
+                     if (wineInfos.size() > 1) {
+                         data.put("wineVersion", wineInfos.get(sWineVersion.getSelectedItemPosition()).identifier());
+diff --git a/app/src/main/java/com/winlator/ContainersFragment.java b/app/src/main/java/com/winlator/ContainersFragment.java
+index aab4c0a..7e2232a 100644
+--- a/app/src/main/java/com/winlator/ContainersFragment.java
++++ b/app/src/main/java/com/winlator/ContainersFragment.java
+@@ -149,6 +149,9 @@ public class ContainersFragment extends Fragment {
+                     case R.id.menu_item_file_manager:
+                         activity.showFragment(new ContainerFileManagerFragment(container.id));
+                         break;
++                    case R.id.menu_item_game_saves:
++                        new com.winlator.contentdialog.GameSavesDialog(activity, container).show();
++                        break;
+                     case R.id.menu_item_edit:
+                         activity.showFragment(new ContainerDetailFragment(container.id));
+                         break;
+diff --git a/app/src/main/java/com/winlator/SettingsFragment.java b/app/src/main/java/com/winlator/SettingsFragment.java
+index c6e62e9..6176ddb 100644
+--- a/app/src/main/java/com/winlator/SettingsFragment.java
++++ b/app/src/main/java/com/winlator/SettingsFragment.java
+@@ -36,6 +36,7 @@ import androidx.preference.PreferenceManager;
+ 
+ import com.google.android.material.navigation.NavigationView;
+ import com.winlator.box64.Box64EditPresetDialog;
++import com.winlator.core.BackgroundGuestPolicy;
+ import com.winlator.box64.Box64Preset;
+ import com.winlator.box64.Box64PresetManager;
+ import com.winlator.container.Container;
+@@ -192,16 +193,39 @@ public class SettingsFragment extends Fragment {
+         final CheckBox cbKeepRunningInBackground = view.findViewById(R.id.CBKeepRunningInBackground);
+         cbKeepRunningInBackground.setChecked(preferences.getBoolean("keep_running_in_background", false));
+ 
++        final CheckBox cbMinResources = view.findViewById(R.id.CBMinResourcesInBackground);
++        cbMinResources.setChecked(preferences.getBoolean(BackgroundGuestPolicy.ENABLED, false));
++        final CheckBox cbMuteBackground = view.findViewById(R.id.CBMuteBackgroundGame);
++        cbMuteBackground.setChecked(preferences.getBoolean(BackgroundGuestPolicy.MUTE, true));
++        final View llPowerOptions = view.findViewById(R.id.LLBackgroundMinResourcesOptions);
++        final Spinner sBackgroundCpuDuty = view.findViewById(R.id.SBackgroundCpuDuty);
++        final int[] dutyValues = {100, 50, 25};
++        ArrayAdapter<String> dutyAdapter = new ArrayAdapter<>(context, android.R.layout.simple_spinner_item,
++                new String[]{getString(R.string.background_cpu_duty_unlimited), "50%", "25%"});
++        dutyAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
++        sBackgroundCpuDuty.setAdapter(dutyAdapter);
++        int duty = preferences.getInt(BackgroundGuestPolicy.CPU_DUTY, 100);
++        sBackgroundCpuDuty.setSelection(duty == 25 ? 2 : duty == 50 ? 1 : 0);
++
+         final CheckBox cbShowDiagnosticsOnStart = view.findViewById(R.id.CBShowDiagnosticsOnStart);
+         cbShowDiagnosticsOnStart.setChecked(preferences.getBoolean("show_diagnostics_on_start", true));
+ 
+         final CheckBox cbEnableBackgroundProtection = view.findViewById(R.id.CBEnableBackgroundProtection);
+         cbEnableBackgroundProtection.setChecked(preferences.getBoolean("enable_background_protection", true));
++        Runnable updatePowerOptions = () -> {
++            boolean canUse = cbEnableBackgroundProtection.isChecked() && cbKeepRunningInBackground.isChecked();
++            cbMinResources.setVisibility(canUse ? View.VISIBLE : View.GONE);
++            llPowerOptions.setVisibility(canUse && cbMinResources.isChecked() ? View.VISIBLE : View.GONE);
++        };
++        cbKeepRunningInBackground.setOnCheckedChangeListener((button, checked) -> updatePowerOptions.run());
++        cbMinResources.setOnCheckedChangeListener((button, checked) -> updatePowerOptions.run());
++        updatePowerOptions.run();
+         cbEnableBackgroundProtection.setOnCheckedChangeListener((buttonView, isChecked) -> {
+             cbEnableBackgroundWakelock.setVisibility(isChecked ? View.VISIBLE : View.GONE);
+             if (!isChecked) cbEnableBackgroundWakelock.setChecked(false);
+             cbKeepRunningInBackground.setVisibility(isChecked ? View.VISIBLE : View.GONE);
+             if (!isChecked) cbKeepRunningInBackground.setChecked(false);
++            updatePowerOptions.run();
+ 
+             if (isChecked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                 if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+@@ -300,6 +324,9 @@ public class SettingsFragment extends Fragment {
+             editor.putBoolean("enable_background_protection", cbEnableBackgroundProtection.isChecked());
+             editor.putBoolean("enable_background_wakelock", cbEnableBackgroundWakelock.isChecked());
+             editor.putBoolean("keep_running_in_background", cbKeepRunningInBackground.isChecked());
++            editor.putBoolean(BackgroundGuestPolicy.ENABLED, cbMinResources.isChecked());
++            editor.putBoolean(BackgroundGuestPolicy.MUTE, cbMuteBackground.isChecked());
++            editor.putInt(BackgroundGuestPolicy.CPU_DUTY, dutyValues[Math.max(0, sBackgroundCpuDuty.getSelectedItemPosition())]);
+             editor.putBoolean("show_diagnostics_on_start", cbShowDiagnosticsOnStart.isChecked());
+             editor.putBoolean("save_mem_on_run_from_steam", cbSaveMemOnRunFromSteam.isChecked());
+             putGamepadPlayerConfigs(view, editor);
+diff --git a/app/src/main/java/com/winlator/XServerDisplayActivity.java b/app/src/main/java/com/winlator/XServerDisplayActivity.java
+index fd7bda0..811b720 100644
+--- a/app/src/main/java/com/winlator/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/XServerDisplayActivity.java
+@@ -21,6 +21,7 @@ import android.widget.Spinner;
+ 
+ import androidx.annotation.NonNull;
+ import androidx.annotation.Nullable;
++import androidx.appcompat.app.AlertDialog;
+ import androidx.appcompat.app.AppCompatActivity;
+ import androidx.core.view.GravityCompat;
+ import androidx.drawerlayout.widget.DrawerLayout;
+@@ -40,11 +41,13 @@ import com.winlator.contentdialog.ContentDialog;
+ import com.winlator.contentdialog.DXVKConfigDialog;
+ import com.winlator.contentdialog.DebugDialog;
+ import com.winlator.contentdialog.ScreenEffectDialog;
++import com.winlator.contentdialog.GameSavesDialog;
+ import com.winlator.contentdialog.TurnipConfigDialog;
+ import com.winlator.contentdialog.VKD3DConfigDialog;
+ import com.winlator.contentdialog.VirGLConfigDialog;
+ import com.winlator.contentdialog.WineD3DConfigDialog;
+ import com.winlator.core.AppUtils;
++import com.winlator.core.BackgroundGuestPolicy;
+ import com.winlator.core.DefaultVersion;
+ import com.winlator.core.EnvVars;
+ import com.winlator.core.FileUtils;
+@@ -100,13 +103,23 @@ import org.json.JSONObject;
+ import java.io.File;
+ import java.util.ArrayList;
+ import java.util.Iterator;
++import java.util.concurrent.ExecutorService;
+ import java.util.concurrent.Executors;
+ 
+ public class XServerDisplayActivity extends AppCompatActivity implements NavigationView.OnNavigationItemSelectedListener {
+     private XServerView xServerView;
+     private InputControlsView inputControlsView;
+     private TouchpadView touchpadView;
++    // Published on the UI thread after the session startup worker finishes.
+     private XEnvironment environment;
++    private BackgroundGuestPolicy backgroundPolicy;
++    private boolean resumed;
++    private boolean viewPaused;
++    private boolean environmentPaused;
++    private boolean closingSession;
++    private boolean shutdownRequested;
++    private Integer pendingGuestExit;
++    private PreloaderDialog preloaderDialog;
+     private DrawerLayout drawerLayout;
+     private Container container;
+     private XServer xServer;
+@@ -148,7 +161,7 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
+         com.winlator.core.Diagnostics.event(this, "game screen: onCreate (savedInstanceState "+(savedInstanceState != null ? "present" : "null")+")");
+         com.winlator.core.Diagnostics.startHeartbeat(this);
+ 
+-        final PreloaderDialog preloaderDialog = new PreloaderDialog(this);
++        preloaderDialog = new PreloaderDialog(this);
+         preferences = PreferenceManager.getDefaultSharedPreferences(this);
+         boolean useAndroidClipboardOnWine = preferences.getBoolean("use_android_clipboard_on_wine", false);
+         clipboardManager = useAndroidClipboardOnWine ? (ClipboardManager)getSystemService(CLIPBOARD_SERVICE) : null;
+@@ -163,6 +176,7 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
+         if (enableLogs) ProcessHelper.addDebugCallback(debugDialog = new DebugDialog(this));
+         Menu menu = navigationView.getMenu();
+         menu.findItem(R.id.menu_item_logs).setVisible(enableLogs);
++        menu.findItem(R.id.menu_item_game_saves).setVisible(!isGenerateWineprefix());
+         navigationView.setNavigationItemSelectedListener(this);
+ 
+         rootFS = RootFS.find(this);
+@@ -269,7 +283,8 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
+ 
+         setupUI();
+ 
+-        Executors.newSingleThreadExecutor().execute(() -> {
++        ExecutorService startup = Executors.newSingleThreadExecutor();
++        startup.execute(() -> {
+             if (!isGenerateWineprefix()) {
+                 setupWineSystemFiles();
+                 extractGraphicsDriverFiles();
+@@ -277,6 +292,7 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
+             }
+             setupXEnvironment();
+         });
++        startup.shutdown();
+     }
+ 
+     @Override
+@@ -321,10 +337,9 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
+     public void onResume() {
+         super.onResume();
+         com.winlator.core.Diagnostics.event(this, "game screen: onResume; "+com.winlator.core.Diagnostics.stateLine(this));
+-        if (environment != null) {
+-            xServerView.onResume();
+-            environment.onResume();
+-        }
++        resumed = true;
++        updateSessionVisibility();
++        if (pendingGuestExit != null) showGuestExit();
+         ForegroundService.onResumeSession(this);
+     }
+ 
+@@ -333,27 +348,41 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
+         ForegroundService.onPauseSession(this);
+         super.onPause();
+         com.winlator.core.Diagnostics.event(this, "game screen: onPause (finishing="+isFinishing()+", pip="+isInPictureInPictureMode()+", keepRunning="+isKeepRunningInBackground()+")");
+-        if (environment != null && !isInPictureInPictureMode()) {
+-            // Stock behaviour: SIGSTOP the Wine/Box64 processes while Winlator is not visible.
+-            // Optional: keep them running (e.g. HoMM3 AI turn) under the foreground service.
+-            if (!isKeepRunningInBackground()) environment.onPause();
+-            xServerView.onPause();
++        resumed = false;
++        updateSessionVisibility();
++    }
++
++    private void updateSessionVisibility() {
++        if (environment == null || xServerView == null || closingSession) return;
++        boolean hidden = !resumed && !isInPictureInPictureMode();
++        if (hidden != viewPaused) {
++            viewPaused = hidden;
++            if (hidden) xServerView.onPause();
++            else xServerView.onResume();
+         }
++        boolean keepRunning = isKeepRunningInBackground();
++        boolean pauseGuest = hidden && !keepRunning;
++        if (pauseGuest != environmentPaused) {
++            environmentPaused = pauseGuest;
++            if (pauseGuest) environment.onPause();
++            else environment.onResume();
++        }
++        if (backgroundPolicy != null) backgroundPolicy.setActive(hidden && keepRunning);
+     }
+ 
+     @Override
+     public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode, Configuration newConfig) {
+         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
+         ForegroundService.setPipMode(isInPictureInPictureMode);
++        updateSessionVisibility();
+     }
+ 
+     @Override
+     protected void onDestroy() {
+         com.winlator.core.Diagnostics.event(this, "game screen: onDestroy (finishing="+isFinishing()+", changingConfigurations="+isChangingConfigurations()+") -> stopping Wine");
+         com.winlator.core.Diagnostics.stopHeartbeat();
+-        winHandler.stop();
+-        if (environment != null) environment.stopEnvironmentComponents();
+-        ForegroundService.stopSession(this);
++        closingSession = true;
++        stopGuestResources();
+         super.onDestroy();
+     }
+ 
+@@ -426,6 +455,10 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
+             case R.id.menu_item_touchpad_help:
+                 showTouchpadHelpDialog();
+                 break;
++            case R.id.menu_item_game_saves:
++                drawerLayout.closeDrawers();
++                if (container != null) new GameSavesDialog(this, container).show();
++                break;
+             case R.id.menu_item_exit:
+                 exit();
+                 break;
+@@ -450,9 +483,10 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
+     }
+ 
+     private void exit() {
++        if (closingSession) return;
++        closingSession = true;
+         com.winlator.core.Diagnostics.event(this, "game screen: exit() -> closing session and restarting app");
+-        winHandler.stop();
+-        if (environment != null) environment.stopEnvironmentComponents();
++        stopGuestResources();
+ 
+         Intent intent = getIntent();
+         if (intent.hasExtra("exec_path")) {
+@@ -462,9 +496,44 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
+             AppUtils.restartApplication(this, options);
+         }
+         else AppUtils.restartApplication(this);
++    }
++
++    private void stopGuestResources() {
++        if (backgroundPolicy != null) {
++            backgroundPolicy.close();
++            backgroundPolicy = null;
++        }
++        winHandler.stop();
++        if (!shutdownRequested && environment != null) {
++            shutdownRequested = true;
++            environment.stopEnvironmentComponents();
++        }
+         ForegroundService.stopSession(this);
+     }
+ 
++    private void onGuestTerminated(int status) {
++        com.winlator.core.Diagnostics.event(this, "guest main process exited, status=" + status
++                + "; " + com.winlator.core.Diagnostics.stateLine(this));
++        if (closingSession || isDestroyed() || isFinishing()) return;
++        if (resumed && !ForegroundService.isDeviceLocked()) {
++            exit();
++            return;
++        }
++        closingSession = true;
++        pendingGuestExit = status;
++        stopGuestResources();
++    }
++
++    private void showGuestExit() {
++        int status = pendingGuestExit;
++        pendingGuestExit = null;
++        preloaderDialog.close();
++        new AlertDialog.Builder(this).setTitle(R.string.guest_background_ended)
++                .setMessage(getString(R.string.guest_background_exit_status, status))
++                .setPositiveButton(android.R.string.ok, (dialog, which) -> finish())
++                .setOnCancelListener(dialog -> finish()).show();
++    }
++
+     private void setupWineSystemFiles() {
+         String appVersion = String.valueOf(AppUtils.getVersionCode(this));
+         String rfsVersion = String.valueOf(rootFS.getVersion());
+@@ -540,21 +609,24 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
+             envVars.putAll(container.getEnvVars());
+             if (shortcut != null) envVars.putAll(shortcut.getExtra("envVars"));
+             if (!envVars.has("WINEESYNC")) envVars.put("WINEESYNC", "1");
++            if ("true".equals(container.getExtra(Container.HOTA_DYNACACHE)) && !envVars.has("BOX64_DYNACACHE")) {
++                envVars.put("BOX64_DYNACACHE", "1");
++            }
+ 
+             guestProgramLauncherComponent.setBox64Preset(shortcut != null ? shortcut.getExtra("box64Preset", container.getBox64Preset()) : container.getBox64Preset());
+         }
+ 
+-        environment = new XEnvironment(this, rootFS);
+-        environment.addComponent(new SysVSharedMemoryComponent(xServer, UnixSocketConfig.create(rootPath, UnixSocketConfig.SYSVSHM_SERVER_PATH)));
+-        environment.addComponent(new XServerComponent(xServer, UnixSocketConfig.create(rootPath, UnixSocketConfig.XSERVER_PATH)));
+-        environment.addComponent(new NetworkInfoUpdateComponent());
++        XEnvironment session = new XEnvironment(this, rootFS);
++        session.addComponent(new SysVSharedMemoryComponent(xServer, UnixSocketConfig.create(rootPath, UnixSocketConfig.SYSVSHM_SERVER_PATH)));
++        session.addComponent(new XServerComponent(xServer, UnixSocketConfig.create(rootPath, UnixSocketConfig.XSERVER_PATH)));
++        session.addComponent(new NetworkInfoUpdateComponent());
+ 
+         if (audioDriver.equals(AudioDrivers.ALSA)) {
+             envVars.put("ANDROID_ALSA_SERVER", rootPath+UnixSocketConfig.ALSA_SERVER_PATH);
+             envVars.put("ANDROID_ASERVER_USE_SHM", ALSAClient.USE_SHARED_MEMORY ? "true" : "false");
+ 
+             ALSAClient.Options options = ALSAClient.Options.fromKeyValueSet(audioDriverConfig);
+-            environment.addComponent(new ALSAServerComponent(UnixSocketConfig.create(rootPath, UnixSocketConfig.ALSA_SERVER_PATH), options));
++            session.addComponent(new ALSAServerComponent(UnixSocketConfig.create(rootPath, UnixSocketConfig.ALSA_SERVER_PATH), options));
+         }
+         else if (audioDriver.equals(AudioDrivers.PULSEAUDIO)) {
+             PulseAudioComponent pulseAudioComponent = new PulseAudioComponent(UnixSocketConfig.create(rootPath, UnixSocketConfig.PULSE_SERVER_PATH));
+@@ -566,36 +638,49 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
+                 pulseAudioComponent.setPerformanceMode(audioDriverConfig.getInt("performanceMode", AudioDriverConfigDialog.DEFAULT_PERFORMANCE_MODE));
+             }
+             else envVars.put("PULSE_LATENCY_MSEC", AudioDriverConfigDialog.DEFAULT_LATENCY_MILLIS);
+-            environment.addComponent(pulseAudioComponent);
++            session.addComponent(pulseAudioComponent);
+         }
+ 
+-        if (graphicsDriver[0].equals(GraphicsDrivers.VORTEK)) {
++        boolean gdiOnly = container != null && "true".equals(container.getExtra(Container.HOTA_GDI_ONLY))
++                && DXWrappers.WINED3D.equals(dxwrapper) && "gdi".equals(dxwrapperConfig[0].get("renderer"));
++        if (!gdiOnly && graphicsDriver[0].equals(GraphicsDrivers.VORTEK)) {
+             VortekRendererComponent.Options options = VortekRendererComponent.Options.fromKeyValueSet(this, graphicsDriverConfig[0]);
+             VortekRendererComponent vortekRendererComponent = new VortekRendererComponent(xServer, UnixSocketConfig.create(rootPath, UnixSocketConfig.VORTEK_SERVER_PATH), options);
+-            environment.addComponent(vortekRendererComponent);
++            session.addComponent(vortekRendererComponent);
+         }
+-        if (graphicsDriver[1].equals(GraphicsDrivers.VIRGL)) {
+-            environment.addComponent(new VirGLRendererComponent(xServer, UnixSocketConfig.create(rootPath, UnixSocketConfig.VIRGL_SERVER_PATH)));
++        if (!gdiOnly && graphicsDriver[1].equals(GraphicsDrivers.VIRGL)) {
++            session.addComponent(new VirGLRendererComponent(xServer, UnixSocketConfig.create(rootPath, UnixSocketConfig.VIRGL_SERVER_PATH)));
+         }
+ 
+         guestProgramLauncherComponent.setEnvVars(envVars);
+-        guestProgramLauncherComponent.setTerminationCallback((status) -> {
+-            com.winlator.core.Diagnostics.event(this, "guest main process exited, status="+status+" (0 = normal exit, 137 = killed by SIGKILL, 139 = SIGSEGV); "+com.winlator.core.Diagnostics.stateLine(this));
+-            exit();
+-        });
+-        environment.addComponent(guestProgramLauncherComponent);
++        guestProgramLauncherComponent.setTerminationCallback(status -> runOnUiThread(() -> onGuestTerminated(status)));
++        session.addComponent(guestProgramLauncherComponent);
+ 
+         if (isGenerateWineprefix()) {
+             wineInfo = getIntent().getParcelableExtra("wine_info");
+-            if (wineInfo != null) WineInstaller.generateWineprefix(wineInfo, environment);
++            if (wineInfo != null) WineInstaller.generateWineprefix(wineInfo, session);
+         }
+         if (overrideEnvVars != null) {
+             envVars.putAll(overrideEnvVars);
+             overrideEnvVars = null;
+         }
+-        environment.startEnvironmentComponents();
+-
+-        winHandler.start();
++        session.startEnvironmentComponents();
++        runOnUiThread(() -> {
++            if (isDestroyed() || isFinishing() || closingSession) {
++                session.stopEnvironmentComponents();
++                return;
++            }
++            environment = session;
++            winHandler.start();
++            if (container != null && isKeepRunningInBackground()
++                    && preferences.getBoolean(BackgroundGuestPolicy.ENABLED, false)) {
++                boolean mute = preferences.getBoolean(BackgroundGuestPolicy.MUTE, true);
++                backgroundPolicy = new BackgroundGuestPolicy(this, guestProgramLauncherComponent::getPid,
++                        preferences.getInt(BackgroundGuestPolicy.CPU_DUTY, 100),
++                        muted -> { if (mute) setBackgroundAudio(session, muted); });
++            }
++            updateSessionVisibility();
++        });
+         envVars.clear();
+         graphicsDriver = null;
+         dxwrapperConfig = null;
+@@ -605,6 +690,13 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
+         wincomponents = null;
+     }
+ 
++    private static void setBackgroundAudio(XEnvironment session, boolean muted) {
++        ALSAServerComponent alsa = session.getComponent(ALSAServerComponent.class);
++        if (alsa != null) alsa.setBackgroundMuted(muted);
++        PulseAudioComponent pulse = session.getComponent(PulseAudioComponent.class);
++        if (pulse != null) pulse.setBackgroundMuted(muted);
++    }
++
+     private void setupUI() {
+         FrameLayout rootView = findViewById(R.id.FLXServerDisplay);
+         xServerView = new XServerView(this, xServer);
+diff --git a/app/src/main/java/com/winlator/alsaserver/ALSAClient.java b/app/src/main/java/com/winlator/alsaserver/ALSAClient.java
+index 160bb8f..459f69a 100644
+--- a/app/src/main/java/com/winlator/alsaserver/ALSAClient.java
++++ b/app/src/main/java/com/winlator/alsaserver/ALSAClient.java
+@@ -4,6 +4,7 @@ import android.content.Context;
+ import android.media.AudioFormat;
+ import android.media.AudioManager;
+ import android.media.AudioTrack;
++import android.os.SystemClock;
+ 
+ import com.winlator.contentdialog.AudioDriverConfigDialog;
+ import com.winlator.core.KeyValueSet;
+@@ -25,7 +26,10 @@ public class ALSAClient {
+         }
+     }
+     private DataType dataType = DataType.U8;
+-    private AudioTrack audioTrack = null;
++    private volatile AudioTrack audioTrack;
++    private volatile boolean backgroundMuted;
++    private boolean playingRequested;
++    private long nextSilentWrite;
+     private byte channels = 2;
+     private int sampleRate = 0;
+     private int position;
+@@ -68,7 +72,8 @@ public class ALSAClient {
+         this.options = options;
+     }
+ 
+-    public void release() {
++    public synchronized void release() {
++        playingRequested = false;
+         if (sharedBuffer != null) {
+             SysVSharedMemory.unmapSHMSegment(sharedBuffer, sharedBuffer.capacity());
+             sharedBuffer = null;
+@@ -101,7 +106,7 @@ public class ALSAClient {
+         return channels <= 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO;
+     }
+ 
+-    public void prepare() {
++    public synchronized void prepare() {
+         position = 0;
+         previousUnderrunCount = 0;
+         frameBytes = (byte)(channels * dataType.byteCount);
+@@ -123,30 +128,44 @@ public class ALSAClient {
+ 
+         bufferCapacity = audioTrack.getBufferCapacityInFrames();
+         if (options.volume != 1.0f) audioTrack.setVolume(options.volume);
+-        audioTrack.play();
++        start();
+     }
+ 
+-    public void start() {
+-        if (audioTrack != null && audioTrack.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
++    public synchronized void start() {
++        playingRequested = true;
++        if (!backgroundMuted && audioTrack != null && audioTrack.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
+             audioTrack.play();
+         }
+     }
+ 
+-    public void stop() {
++    public synchronized void stop() {
++        playingRequested = false;
+         if (audioTrack != null) {
+             audioTrack.stop();
+             audioTrack.flush();
+         }
+     }
+ 
+-    public void pause() {
++    public synchronized void pause() {
++        playingRequested = false;
+         if (audioTrack != null) audioTrack.pause();
+     }
+ 
+-    public void drain() {
++    public synchronized void drain() {
+         if (audioTrack != null) audioTrack.flush();
+     }
+ 
++    public synchronized void setBackgroundMuted(boolean muted) {
++        if (backgroundMuted == muted) return;
++        backgroundMuted = muted;
++        if (audioTrack == null) return;
++        if (muted) {
++            audioTrack.pause();
++            audioTrack.flush();
++        }
++        else if (playingRequested) audioTrack.play();
++    }
++
+     public void writeDataToTrack(ByteBuffer data) {
+         if (dataType == DataType.S16LE || dataType == DataType.FLOATLE) {
+             data.order(ByteOrder.LITTLE_ENDIAN);
+@@ -155,15 +174,28 @@ public class ALSAClient {
+             data.order(ByteOrder.BIG_ENDIAN);
+         }
+ 
+-        if (audioTrack != null) {
++        AudioTrack track = audioTrack;
++        if (track != null) {
++            if (backgroundMuted) {
++                int bytes = data.limit();
++                // Keep the guest PCM clock moving without sending buffers to Android's mixer.
++                long now = SystemClock.elapsedRealtime();
++                long duration = bytes * 1000L / Math.max(1, frameBytes * sampleRate);
++                nextSilentWrite = Math.max(now, nextSilentWrite) + duration;
++                SystemClock.sleep(Math.min(nextSilentWrite - now, 250));
++                position += bytes;
++                data.rewind();
++                return;
++            }
++            nextSilentWrite = 0;
+             int bytesWritten;
+             data.position(0);
+ 
+             do {
+                 try {
+-                    bytesWritten = audioTrack.write(data, data.remaining(), AudioTrack.WRITE_BLOCKING);
+-                    if (bytesWritten < 0) break;
+-                    increaseBufferSizeIfUnderrunOccurs();
++                    bytesWritten = track.write(data, data.remaining(), AudioTrack.WRITE_BLOCKING);
++                    if (bytesWritten <= 0 || backgroundMuted) break;
++                    increaseBufferSizeIfUnderrunOccurs(track);
+                 }
+                 catch (Exception e) {
+                     break;
+@@ -176,12 +208,12 @@ public class ALSAClient {
+         }
+     }
+ 
+-    private void increaseBufferSizeIfUnderrunOccurs() {
+-        int underrunCount = audioTrack.getUnderrunCount();
++    private void increaseBufferSizeIfUnderrunOccurs(AudioTrack track) {
++        int underrunCount = track.getUnderrunCount();
+         if (underrunCount > previousUnderrunCount && bufferSize < bufferCapacity) {
+             previousUnderrunCount = (short)underrunCount;
+             bufferSize += framesPerBuffer;
+-            audioTrack.setBufferSizeInFrames(bufferSize);
++            track.setBufferSizeInFrames(bufferSize);
+         }
+     }
+ 
+diff --git a/app/src/main/java/com/winlator/alsaserver/ALSAClientConnectionHandler.java b/app/src/main/java/com/winlator/alsaserver/ALSAClientConnectionHandler.java
+index 0385ca0..a1e007f 100644
+--- a/app/src/main/java/com/winlator/alsaserver/ALSAClientConnectionHandler.java
++++ b/app/src/main/java/com/winlator/alsaserver/ALSAClientConnectionHandler.java
+@@ -3,20 +3,34 @@ package com.winlator.alsaserver;
+ import com.winlator.xconnector.ConnectedClient;
+ import com.winlator.xconnector.ConnectionHandler;
+ 
++import java.util.HashSet;
++import java.util.Set;
++
+ public class ALSAClientConnectionHandler implements ConnectionHandler {
+     private final ALSAClient.Options options;
++    private final Set<ALSAClient> clients = new HashSet<>();
++    private boolean backgroundMuted;
+ 
+     public ALSAClientConnectionHandler(ALSAClient.Options options) {
+         this.options = options;
+     }
+ 
+     @Override
+-    public void handleNewConnection(ConnectedClient client) {
+-        client.setTag(new ALSAClient(options));
++    public synchronized void handleNewConnection(ConnectedClient client) {
++        ALSAClient audio = new ALSAClient(options);
++        audio.setBackgroundMuted(backgroundMuted);
++        clients.add(audio);
++        client.setTag(audio);
+     }
+ 
+     @Override
+-    public void handleConnectionShutdown(ConnectedClient client) {
+-        if (client.getTag() != null) ((ALSAClient)client.getTag()).release();
++    public synchronized void handleConnectionShutdown(ConnectedClient client) {
++        ALSAClient audio = (ALSAClient)client.getTag();
++        if (clients.remove(audio)) audio.release();
++    }
++
++    public synchronized void setBackgroundMuted(boolean muted) {
++        backgroundMuted = muted;
++        for (ALSAClient client : clients) client.setBackgroundMuted(muted);
+     }
+ }
+diff --git a/app/src/main/java/com/winlator/container/Container.java b/app/src/main/java/com/winlator/container/Container.java
+index 580db5a..afebc80 100644
+--- a/app/src/main/java/com/winlator/container/Container.java
++++ b/app/src/main/java/com/winlator/container/Container.java
+@@ -17,6 +17,9 @@ import java.io.File;
+ import java.util.Iterator;
+ 
+ public class Container {
++    public static final String HOTA_GDI_ONLY = "hotaGdiOnly";
++    public static final String HOTA_DYNACACHE = "hotaDynacache";
++
+     public static final String DEFAULT_ENV_VARS = "ZINK_DESCRIPTORS=lazy ZINK_DEBUG=compact MESA_SHADER_CACHE_DISABLE=false MESA_SHADER_CACHE_MAX_SIZE=512MB mesa_glthread=true WINEESYNC=1 TU_DEBUG=noconform";
+     public static final String DEFAULT_SCREEN_SIZE = "1280x720";
+     public static final String DEFAULT_AUDIO_DRIVER = AudioDrivers.ALSA;
+diff --git a/app/src/main/java/com/winlator/container/ContainerManager.java b/app/src/main/java/com/winlator/container/ContainerManager.java
+index 1708187..7af371b 100644
+--- a/app/src/main/java/com/winlator/container/ContainerManager.java
++++ b/app/src/main/java/com/winlator/container/ContainerManager.java
+@@ -154,6 +154,11 @@ public class ContainerManager {
+         dstContainer.setStartupSelection(srcContainer.getStartupSelection());
+         dstContainer.setBox64Preset(srcContainer.getBox64Preset());
+         dstContainer.setDesktopTheme(srcContainer.getDesktopTheme());
++        for (String key : new String[]{Container.HOTA_GDI_ONLY, Container.HOTA_DYNACACHE,
++                com.winlator.core.GameSaveTransfer.SOURCE, com.winlator.core.GameSaveTransfer.DESTINATION,
++                com.winlator.core.GameSaveTransfer.EXTENSIONS}) {
++            dstContainer.putExtra(key, srcContainer.getExtra(key, null));
++        }
+         dstContainer.saveData();
+ 
+         maxContainerId++;
+diff --git a/app/src/main/java/com/winlator/container/DXWrapperPicker.java b/app/src/main/java/com/winlator/container/DXWrapperPicker.java
+index 22980d4..bd4e512 100644
+--- a/app/src/main/java/com/winlator/container/DXWrapperPicker.java
++++ b/app/src/main/java/com/winlator/container/DXWrapperPicker.java
+@@ -55,6 +55,12 @@ public class DXWrapperPicker {
+         }
+     }
+ 
++    public void selectWineD3DGdi() {
++        TaggedSelectionBox selection = (TaggedSelectionBox)container.getChildAt(0);
++        selection.setSelectedItem(DXWrappers.getName(DXWrappers.WINED3D));
++        selection.setTag("renderer=gdi");
++    }
++
+     public String getDXWrapper() {
+         TaggedSelectionBox taggedSelectionBox = (TaggedSelectionBox)container.getChildAt(0);
+         return StringUtils.parseIdentifier(taggedSelectionBox.getSelectedItem());
+diff --git a/app/src/main/java/com/winlator/contentdialog/GameSavesDialog.java b/app/src/main/java/com/winlator/contentdialog/GameSavesDialog.java
+new file mode 100644
+index 0000000..458cd40
+--- /dev/null
++++ b/app/src/main/java/com/winlator/contentdialog/GameSavesDialog.java
+@@ -0,0 +1,172 @@
++package com.winlator.contentdialog;
++
++import android.app.Activity;
++import android.content.ClipData;
++import android.content.Intent;
++import android.net.Uri;
++import android.view.LayoutInflater;
++import android.view.View;
++import android.widget.Button;
++import android.widget.EditText;
++import android.widget.Toast;
++
++import androidx.appcompat.app.AlertDialog;
++import androidx.core.content.FileProvider;
++
++import com.winlator.R;
++import com.winlator.container.Container;
++import com.winlator.container.Drive;
++import com.winlator.core.FileUtils;
++import com.winlator.core.GameSaveTransfer;
++
++import java.io.File;
++import java.io.IOException;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.Set;
++import java.util.concurrent.TimeUnit;
++
++public final class GameSavesDialog {
++    private final Activity activity;
++    private final Container container;
++
++    public GameSavesDialog(Activity activity, Container container) {
++        this.activity = activity;
++        this.container = container;
++    }
++
++    public void show() {
++        View view = LayoutInflater.from(activity).inflate(R.layout.game_saves_dialog, null);
++        EditText source = view.findViewById(R.id.ETGameSaveSource);
++        EditText destination = view.findViewById(R.id.ETGameSaveDestination);
++        EditText extensions = view.findViewById(R.id.ETGameSaveExtensions);
++        source.setText(container.getExtra(GameSaveTransfer.SOURCE));
++        destination.setText(container.getExtra(GameSaveTransfer.DESTINATION, GameSaveTransfer.DEFAULT_DESTINATION));
++        extensions.setText(container.getExtra(GameSaveTransfer.EXTENSIONS, GameSaveTransfer.DEFAULT_EXTENSIONS));
++
++        AlertDialog dialog = new AlertDialog.Builder(activity)
++                .setTitle(R.string.game_saves).setView(view)
++                .setPositiveButton(R.string.game_saves_copy, null)
++                .setNeutralButton(R.string.game_saves_share, null)
++                .setNegativeButton(android.R.string.cancel, null).create();
++        dialog.show();
++        Button copy = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
++        Button share = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
++        Button cancel = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
++        Button save = view.findViewById(R.id.BTGameSaveSettings);
++        save.setOnClickListener(v -> {
++            if (saveSettings(source, destination, extensions) != null) dialog.dismiss();
++        });
++        View.OnClickListener export = v -> {
++            Set<String> types = saveSettings(source, destination, extensions);
++            if (types == null) return;
++            final String from = source.getText().toString().trim();
++            final String to = destination.getText().toString().trim();
++            for (Button button : new Button[]{copy, share, cancel, save}) button.setEnabled(false);
++            dialog.setCancelable(false);
++            new Thread(() -> {
++                try {
++                    File file = GameSaveTransfer.copyLatest(new File(container.getRootDir(), ".wine/drive_c").toPath(),
++                            from, getDDrive().toPath(), to, types).toFile();
++                    File staged = v == share ? prepareShare(file) : null;
++                    activity.runOnUiThread(() -> {
++                        if (activity.isFinishing() || activity.isDestroyed()) return;
++                        dialog.dismiss();
++                        if (staged != null) share(staged);
++                        else Toast.makeText(activity, activity.getString(R.string.game_saves_copied, file.getName()),
++                                Toast.LENGTH_LONG).show();
++                    });
++                }
++                catch (IOException | RuntimeException e) {
++                    android.util.Log.w("GameSaves", "Save transfer failed", e);
++                    activity.runOnUiThread(() -> {
++                        if (activity.isFinishing() || activity.isDestroyed()) return;
++                        for (Button button : new Button[]{copy, share, cancel, save}) button.setEnabled(true);
++                        dialog.setCancelable(true);
++                        Toast.makeText(activity, getError(e), Toast.LENGTH_LONG).show();
++                    });
++                }
++            }, "GameSaveTransfer").start();
++        };
++        copy.setOnClickListener(export);
++        share.setOnClickListener(export);
++    }
++
++    private Set<String> saveSettings(EditText source, EditText destination, EditText extensions) {
++        String from = source.getText().toString().trim();
++        String to = destination.getText().toString().trim();
++        String filter = extensions.getText().toString().trim();
++        if (!GameSaveTransfer.validFolder(from, 'C')) {
++            source.setError(activity.getString(R.string.game_saves_invalid_source));
++            return null;
++        }
++        if (!GameSaveTransfer.validFolder(to, 'D')) {
++            destination.setError(activity.getString(R.string.game_saves_invalid_destination));
++            return null;
++        }
++        try {
++            Set<String> types = GameSaveTransfer.parseExtensions(filter);
++            container.putExtra(GameSaveTransfer.SOURCE, from);
++            container.putExtra(GameSaveTransfer.DESTINATION, to);
++            container.putExtra(GameSaveTransfer.EXTENSIONS, filter);
++            container.saveData();
++            return types;
++        }
++        catch (IllegalArgumentException e) {
++            extensions.setError(activity.getString(R.string.game_saves_invalid_extensions));
++            return null;
++        }
++    }
++
++    private File getDDrive() throws IOException {
++        for (Drive drive : container.drivesIterator()) {
++            if ("D".equalsIgnoreCase(drive.letter)) {
++                File root = new File(drive.path).getCanonicalFile();
++                Path shared = android.os.Environment.getExternalStorageDirectory().getCanonicalFile().toPath();
++                if (root.toPath().startsWith(shared)) return root;
++                // Removable shared volumes use /storage/<volume>; reject app-private mappings.
++                if (root.getPath().matches("/storage/[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}(/.*)?")) return root;
++            }
++        }
++        throw new IOException("D: must map to shared Android storage");
++    }
++
++    private File prepareShare(File file) throws IOException {
++        File root = new File(activity.getCacheDir(), "shared-game-saves");
++        Files.createDirectories(root.toPath());
++        long cutoff = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(2);
++        File[] oldExports = root.listFiles();
++        if (oldExports != null) {
++            for (File old : oldExports) {
++                if (old.lastModified() < cutoff) FileUtils.delete(old);
++            }
++        }
++        Path staging = Files.createTempDirectory(root.toPath(), "export-");
++        return Files.copy(file.toPath(), staging.resolve(file.getName())).toFile();
++    }
++
++    private int getError(Exception error) {
++        if (error instanceof GameSaveTransfer.TransferException) {
++            switch (((GameSaveTransfer.TransferException)error).problem) {
++                case MISSING_SOURCE: return R.string.game_saves_missing_source;
++                case NO_SAVES: return R.string.game_saves_none;
++                case CHANGED_DURING_COPY: return R.string.game_saves_busy;
++                default: return R.string.game_saves_invalid_destination;
++            }
++        }
++        return R.string.game_saves_export_error;
++    }
++
++    private void share(File file) {
++        Uri uri = FileProvider.getUriForFile(activity, activity.getPackageName() + ".FileProvider", file);
++        Intent send = new Intent(Intent.ACTION_SEND).setType("application/octet-stream")
++                .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
++        send.setClipData(ClipData.newRawUri(file.getName(), uri));
++        try {
++            activity.startActivity(Intent.createChooser(send, activity.getString(R.string.game_saves_share)));
++        }
++        catch (android.content.ActivityNotFoundException e) {
++            Toast.makeText(activity, activity.getString(R.string.game_saves_copied, file.getName()), Toast.LENGTH_LONG).show();
++        }
++    }
++}
+diff --git a/app/src/main/java/com/winlator/core/BackgroundGuestPolicy.java b/app/src/main/java/com/winlator/core/BackgroundGuestPolicy.java
+new file mode 100644
+index 0000000..c2baa4e
+--- /dev/null
++++ b/app/src/main/java/com/winlator/core/BackgroundGuestPolicy.java
+@@ -0,0 +1,255 @@
++package com.winlator.core;
++
++import android.content.Context;
++import android.os.Handler;
++import android.os.HandlerThread;
++import android.os.SystemClock;
++import android.system.ErrnoException;
++import android.system.Os;
++import android.system.OsConstants;
++
++import com.winlator.core.GuestCpu.Task;
++
++import java.io.File;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.function.Consumer;
++import java.util.function.IntSupplier;
++
++public final class BackgroundGuestPolicy {
++    public static final String ENABLED = "background_min_resources";
++    public static final String CPU_DUTY = "background_cpu_duty";
++    public static final String MUTE = "background_mute_audio";
++
++    private static final long WINDOW_MS = 2000;
++    private static final long REFRESH_MS = 5000;
++    private static final long TICKS_PER_SECOND = Os.sysconf(OsConstants._SC_CLK_TCK);
++
++    private final Context context;
++    private final IntSupplier launcherPid;
++    private final int duty;
++    private final Consumer<Boolean> mute;
++    private final HandlerThread thread = new HandlerThread("GuestBackgroundPower");
++    private final Handler worker;
++    private final Map<Integer, Task> guests = new HashMap<>();
++    private final Map<Integer, Task> stopped = new HashMap<>();
++    private final Map<Integer, Limits> original = new HashMap<>();
++    private long[] frequencies;
++    private boolean active;
++    private volatile boolean closed;
++
++    private static final class Limits {
++        final int pid;
++        final long start;
++        final long oldMask;
++        final long limitedMask;
++        final long appliedAt;
++
++        Limits(int pid, long start, long oldMask, long limitedMask, long appliedAt) {
++            this.pid = pid;
++            this.start = start;
++            this.oldMask = oldMask;
++            this.limitedMask = limitedMask;
++            this.appliedAt = appliedAt;
++        }
++    }
++
++    public BackgroundGuestPolicy(Context context, IntSupplier launcherPid, int duty, Consumer<Boolean> mute) {
++        this.context = context.getApplicationContext();
++        this.launcherPid = launcherPid;
++        this.mute = mute;
++        this.duty = duty == 25 || duty == 50 ? duty : 100;
++        thread.start();
++        worker = new Handler(thread.getLooper());
++    }
++
++    public void setActive(boolean enabled) {
++        if (!closed) worker.post(() -> {
++            if (closed || active == enabled) return;
++            active = enabled;
++            if (enabled) {
++                frequencies = GuestCpu.maximumFrequencies();
++                refresh.run();
++                mute.accept(true);
++                if (duty < 100) worker.postDelayed(suspend, WINDOW_MS * duty / 100);
++                Diagnostics.event(context, "background resource mode on; CPU duty " + duty + "%; " + GuestCpu.frequencies());
++            }
++            else restore();
++        });
++    }
++
++    public void close() {
++        if (closed) return;
++        closed = true;
++        worker.post(() -> {
++            if (active) {
++                active = false;
++                restore();
++            }
++            thread.quitSafely();
++        });
++    }
++
++    private final Runnable refresh = new Runnable() {
++        @Override public void run() {
++            if (!active || closed) return;
++            collectGuests();
++            original.entrySet().removeIf(entry -> !sameThread(entry.getValue().pid, entry.getKey(), entry.getValue().start));
++            for (Task process : guests.values()) applyLimits(process);
++            worker.postDelayed(this, REFRESH_MS);
++        }
++    };
++
++    private void collectGuests() {
++        List<Task> tasks = GuestCpu.ownedTasks();
++        Set<Integer> ids = new HashSet<>();
++        int root = launcherPid.getAsInt();
++        Map<Integer, Task> updated = new HashMap<>();
++        for (Task task : tasks) {
++            Task known = guests.get(task.id);
++            if (task.id == root || (known != null && task.start == known.start)) {
++                updated.put(task.id, task);
++                ids.add(task.id);
++            }
++        }
++        boolean found;
++        do {
++            found = false;
++            for (Task task : tasks) {
++                if (ids.contains(task.parent) && ids.add(task.id)) {
++                    updated.put(task.id, task);
++                    found = true;
++                }
++            }
++        }
++        while (found);
++        // Wine may daemonize before the first sample; an app UID owns one active guest session.
++        if (root > 0) {
++            for (Task task : tasks) {
++                String name = task.name.toLowerCase(java.util.Locale.ROOT);
++                if ((name.contains("wine") || name.endsWith(".exe") || name.contains("box64"))
++                        && !updated.containsKey(task.id)) updated.put(task.id, task);
++            }
++        }
++        guests.clear();
++        guests.putAll(updated);
++    }
++
++    private void applyLimits(Task process) {
++        for (Task task : threads(process.id)) {
++            if (original.containsKey(task.id)) continue;
++            long mask = GuestCpu.getAffinity(task.id);
++            Limits donor = original.get(task.id == process.id ? process.parent : process.id);
++            if (inheritsMask(task, mask, donor)) {
++                original.put(task.id, new Limits(process.id, task.start, donor.oldMask,
++                        donor.limitedMask, donor.appliedAt));
++                continue;
++            }
++            long lowest = GuestCpu.lowestFrequencyCore(mask, frequencies);
++            if (lowest != 0 && lowest != mask && GuestCpu.setAffinity(task.id, lowest)) {
++                original.put(task.id, new Limits(process.id, task.start, mask, lowest,
++                        SystemClock.elapsedRealtime() * TICKS_PER_SECOND / 1000));
++            }
++        }
++    }
++
++    private final Runnable suspend = new Runnable() {
++        @Override public void run() {
++            if (!active || closed) return;
++            for (Task process : guests.values()) {
++                Task current = GuestCpu.readTask(new File("/proc/" + process.id + "/stat"), process.id);
++                if (current != null && current.start == process.start && current.state != 'T'
++                        && current.state != 't' && sendSignal(process.id, OsConstants.SIGSTOP)) {
++                    stopped.put(process.id, process);
++                }
++            }
++            worker.postDelayed(resume, WINDOW_MS - WINDOW_MS * duty / 100);
++        }
++    };
++
++    private final Runnable resume = new Runnable() {
++        @Override public void run() {
++            resumeGuests();
++            if (active && !closed) worker.postDelayed(suspend, WINDOW_MS * duty / 100);
++        }
++    };
++
++    private void resumeGuests() {
++        for (Task task : stopped.values()) {
++            Task current = GuestCpu.readTask(new File("/proc/" + task.id + "/stat"), task.id);
++            if (current != null && current.start == task.start) sendSignal(task.id, OsConstants.SIGCONT);
++        }
++        stopped.clear();
++    }
++
++    private void restore() {
++        worker.removeCallbacks(refresh);
++        worker.removeCallbacks(suspend);
++        worker.removeCallbacks(resume);
++        collectGuests();
++        // New threads can inherit their leader's background mask. Restore an inherited
++        // mask only when it matches the temporary one. Leave independently changed masks alone.
++        for (Task process : guests.values()) {
++
++            for (Task task : threads(process.id)) {
++                Limits donor = original.get(task.id == process.id ? process.parent : process.id);
++                if (!original.containsKey(task.id) && inheritsMask(task, GuestCpu.getAffinity(task.id), donor)) {
++                    restoreThread(task.id, donor);
++                }
++            }
++        }
++        for (Map.Entry<Integer, Limits> entry : original.entrySet()) {
++            int tid = entry.getKey();
++            Limits saved = entry.getValue();
++            if (sameThread(saved.pid, tid, saved.start)) restoreThread(tid, saved);
++        }
++        original.clear();
++        resumeGuests();
++        guests.clear();
++        mute.accept(false);
++    }
++
++    private static boolean inheritsMask(Task task, long mask, Limits donor) {
++        return donor != null && TICKS_PER_SECOND > 0 && task.start >= donor.appliedAt && mask == donor.limitedMask;
++    }
++
++    private static void restoreThread(int tid, Limits saved) {
++        if (GuestCpu.getAffinity(tid) == saved.limitedMask) {
++            GuestCpu.setAffinity(tid, saved.oldMask);
++        }
++    }
++
++    private static boolean sameThread(int pid, int tid, long start) {
++        Task current = GuestCpu.readTask(new File("/proc/" + pid + "/task/" + tid + "/stat"), tid);
++        return current != null && current.start == start;
++    }
++
++    private static List<Task> threads(int pid) {
++        List<Task> tasks = new ArrayList<>();
++        File[] entries = new File("/proc/" + pid + "/task").listFiles();
++        if (entries == null) return tasks;
++        for (File entry : entries) {
++            try {
++                int id = Integer.parseInt(entry.getName());
++                Task task = GuestCpu.readTask(new File(entry, "stat"), id);
++                if (task != null) tasks.add(task);
++            }
++            catch (NumberFormatException ignored) {}
++        }
++        return tasks;
++    }
++
++    private static boolean sendSignal(int id, int signal) {
++        try {
++            Os.kill(id, signal);
++            return true;
++        }
++        catch (ErrnoException ignored) {
++            return false;
++        }
++    }
++}
+diff --git a/app/src/main/java/com/winlator/core/Diagnostics.java b/app/src/main/java/com/winlator/core/Diagnostics.java
+index 0bf2abd..9a6f329 100644
+--- a/app/src/main/java/com/winlator/core/Diagnostics.java
++++ b/app/src/main/java/com/winlator/core/Diagnostics.java
+@@ -112,7 +112,10 @@ public abstract class Diagnostics {
+         heartbeatHandler.postDelayed(new Runnable() {
+             @Override
+             public void run() {
+-                event(app, "heartbeat: "+stateLine(app));
++                event(app, "heartbeat: " + stateLine(app));
++                if (PreferenceManager.getDefaultSharedPreferences(app).getBoolean(BackgroundGuestPolicy.ENABLED, false)) {
++                    event(app, "guest resource sample:\n" + GuestCpu.frequencies() + "\n" + GuestCpu.diagnostics());
++                }
+                 Handler h = heartbeatHandler;
+                 if (h != null) h.postDelayed(this, HEARTBEAT_MS);
+             }
+@@ -408,6 +411,13 @@ public abstract class Diagnostics {
+         sb.append("Winlator диагностика\n");
+         sb.append("Версия: ").append(version).append("\nПакет: ").append(context.getPackageName()).append("\nВремя отчёта: ").append(now()).append('\n');
+         appendExitReasons(context, sb);
++        header(sb, "Ресурсы игры");
++        SharedPreferences powerPrefs = PreferenceManager.getDefaultSharedPreferences(context);
++        line(sb, "Минимум ресурсов в фоне", () -> powerPrefs.getBoolean(BackgroundGuestPolicy.ENABLED, false));
++        line(sb, "Доля CPU в фоне", () -> powerPrefs.getInt(BackgroundGuestPolicy.CPU_DUTY, 100) + "%");
++        line(sb, "Приостанавливать звук", () -> powerPrefs.getBoolean(BackgroundGuestPolicy.MUTE, true));
++        line(sb, "Частоты CPU", GuestCpu::frequencies);
++        sb.append(GuestCpu.diagnostics()).append('\n');
+         appendWinlator(context, sb);
+         appendAndroid(context, sb);
+         appendProfile(context, sb);
+diff --git a/app/src/main/java/com/winlator/core/GameSaveTransfer.java b/app/src/main/java/com/winlator/core/GameSaveTransfer.java
+new file mode 100644
+index 0000000..43da7f5
+--- /dev/null
++++ b/app/src/main/java/com/winlator/core/GameSaveTransfer.java
+@@ -0,0 +1,170 @@
++package com.winlator.core;
++
++import java.io.IOException;
++import java.nio.channels.FileChannel;
++import java.nio.file.DirectoryStream;
++import java.nio.file.Files;
++import java.nio.file.LinkOption;
++import java.nio.file.Path;
++import java.nio.file.StandardCopyOption;
++import java.nio.file.StandardOpenOption;
++import java.nio.file.attribute.BasicFileAttributes;
++import java.util.HashSet;
++import java.util.Locale;
++import java.util.Objects;
++import java.util.Set;
++
++public final class GameSaveTransfer {
++    public static final String SOURCE = "gameSaveSource";
++    public static final String DESTINATION = "gameSaveDestination";
++    public static final String EXTENSIONS = "gameSaveExtensions";
++    public static final String DEFAULT_DESTINATION = "D:\\Winlator Saves";
++    public static final String DEFAULT_EXTENSIONS = "gm1, gm2, gm3, gmc, sav, save";
++
++    public enum Problem { INVALID_FOLDER, MISSING_SOURCE, NO_SAVES, CHANGED_DURING_COPY }
++
++    public static final class TransferException extends IOException {
++        public final Problem problem;
++
++        private TransferException(Problem problem) {
++            super(problem.name());
++            this.problem = problem;
++        }
++    }
++
++    private GameSaveTransfer() {}
++
++    public static boolean validFolder(String folder, char drive) {
++        try {
++            relativeFolder(folder, drive);
++            return true;
++        }
++        catch (TransferException e) {
++            return false;
++        }
++    }
++
++    public static Set<String> parseExtensions(String input) {
++        Set<String> extensions = new HashSet<>();
++        for (String item : input.split("[,;\\s]+")) {
++            String extension = item.toLowerCase(Locale.ROOT).replaceFirst("^\\.", "");
++            if (!extension.isEmpty()) {
++                if (!extension.matches("[a-z0-9]{1,20}")) throw new IllegalArgumentException();
++                extensions.add(extension);
++            }
++        }
++        if (extensions.isEmpty()) throw new IllegalArgumentException();
++        return extensions;
++    }
++
++    private static String[] relativeFolder(String folder, char drive) throws TransferException {
++        String path = folder.trim().replace('\\', '/');
++        if (path.length() < 3 || Character.toUpperCase(path.charAt(0)) != drive
++                || !path.startsWith(":/", 1) || path.indexOf(':', 2) != -1) {
++            throw new TransferException(Problem.INVALID_FOLDER);
++        }
++        String[] parts = path.substring(3).split("/");
++        for (String part : parts) {
++            if (part.equals("..") || part.equals(".") || part.indexOf('\0') != -1) {
++                throw new TransferException(Problem.INVALID_FOLDER);
++            }
++        }
++        return parts;
++    }
++
++    private static Path resolveFolder(Path root, String folder, char drive, boolean create)
++            throws IOException {
++        Path canonicalRoot = root.toRealPath();
++        Path path = canonicalRoot;
++        for (String name : relativeFolder(folder, drive)) {
++            if (name.isEmpty()) continue;
++            Path child = path.resolve(name);
++            if (!Files.exists(child, LinkOption.NOFOLLOW_LINKS)) {
++                try (DirectoryStream<Path> entries = Files.newDirectoryStream(path)) {
++                    for (Path entry : entries) {
++                        if (entry.getFileName().toString().equalsIgnoreCase(name)) {
++                            child = entry;
++                            break;
++                        }
++                    }
++                }
++            }
++            if (create && !Files.exists(child, LinkOption.NOFOLLOW_LINKS)) Files.createDirectories(child);
++            if (!Files.isDirectory(child)) {
++                throw new TransferException(create ? Problem.INVALID_FOLDER : Problem.MISSING_SOURCE);
++            }
++            path = child.toRealPath();
++            if (!path.startsWith(canonicalRoot)) throw new TransferException(Problem.INVALID_FOLDER);
++        }
++        return path;
++    }
++
++    public static synchronized Path copyLatest(Path cDrive, String sourceFolder, Path dDrive,
++                                               String destinationFolder, Set<String> extensions)
++            throws IOException {
++        if (!Files.isDirectory(cDrive)) throw new TransferException(Problem.MISSING_SOURCE);
++        if (!Files.isDirectory(dDrive)) throw new TransferException(Problem.INVALID_FOLDER);
++        Path source = resolveFolder(cDrive, sourceFolder, 'C', false);
++        Path latest = null;
++        BasicFileAttributes latestAttrs = null;
++        try (DirectoryStream<Path> entries = Files.newDirectoryStream(source)) {
++            for (Path entry : entries) {
++                String name = entry.getFileName().toString();
++                int dot = name.lastIndexOf('.');
++                if (dot <= 0 || !extensions.contains(name.substring(dot + 1).toLowerCase(Locale.ROOT))
++                        || !Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS)) continue;
++                BasicFileAttributes attrs = readAttributes(entry);
++                if (latestAttrs == null || attrs.lastModifiedTime().compareTo(latestAttrs.lastModifiedTime()) > 0
++                        || (attrs.lastModifiedTime().equals(latestAttrs.lastModifiedTime())
++                            && name.compareTo(latest.getFileName().toString()) < 0)) {
++                    latest = entry;
++                    latestAttrs = attrs;
++                }
++            }
++        }
++        if (latest == null) throw new TransferException(Problem.NO_SAVES);
++
++        Path destination = resolveFolder(dDrive, destinationFolder, 'D', true);
++        Path target = destination.resolve(latest.getFileName());
++        if (Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS) && Files.isSameFile(latest, target)) return target;
++        Path temporary = Files.createTempFile(destination, ".winlator-save-", ".tmp");
++        try {
++            Files.copy(latest, temporary, StandardCopyOption.REPLACE_EXISTING, LinkOption.NOFOLLOW_LINKS);
++            BasicFileAttributes after = readAttributes(latest);
++            if (!after.isRegularFile() || !latestAttrs.lastModifiedTime().equals(after.lastModifiedTime())
++                    || latestAttrs.size() != after.size() || !Objects.equals(latestAttrs.fileKey(), after.fileKey())
++                    || !Files.isRegularFile(temporary, LinkOption.NOFOLLOW_LINKS)
++                    || Files.size(temporary) != after.size()) {
++                throw new TransferException(Problem.CHANGED_DURING_COPY);
++            }
++            Files.setLastModifiedTime(temporary, latestAttrs.lastModifiedTime());
++            try (FileChannel channel = FileChannel.open(temporary, StandardOpenOption.WRITE)) {
++                channel.force(true);
++            }
++            if (Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)
++                    && Files.getLastModifiedTime(target).compareTo(latestAttrs.lastModifiedTime()) > 0) {
++                String name = target.getFileName().toString();
++                int dot = name.lastIndexOf('.');
++                target = Files.createTempFile(destination, name.substring(0, dot) + "-", name.substring(dot));
++                try {
++                    Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
++                }
++                catch (IOException e) {
++                    Files.deleteIfExists(target);
++                    throw e;
++                }
++            }
++            else {
++                Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
++            }
++            return target;
++        }
++        finally {
++            Files.deleteIfExists(temporary);
++        }
++    }
++
++    private static BasicFileAttributes readAttributes(Path path) throws IOException {
++        return Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
++    }
++}
+diff --git a/app/src/main/java/com/winlator/core/GuestCpu.java b/app/src/main/java/com/winlator/core/GuestCpu.java
+new file mode 100644
+index 0000000..26bb2bd
+--- /dev/null
++++ b/app/src/main/java/com/winlator/core/GuestCpu.java
+@@ -0,0 +1,169 @@
++package com.winlator.core;
++
++import android.system.ErrnoException;
++import android.system.Os;
++import android.system.OsConstants;
++
++import java.io.BufferedReader;
++import java.io.File;
++import java.io.FileReader;
++import java.io.IOException;
++import java.util.ArrayList;
++import java.util.List;
++
++public final class GuestCpu {
++    static {
++        System.loadLibrary("winlator");
++    }
++
++    private GuestCpu() {}
++
++    static native long getAffinity(int tid);
++    static native boolean setAffinity(int tid, long mask);
++    static final class Task {
++        final int id;
++        final int parent;
++        final char state;
++        final String name;
++        final long start;
++        final long cpuTicks;
++
++        Task(int id, int parent, char state, String name, long start, long cpuTicks) {
++            this.id = id;
++            this.parent = parent;
++            this.state = state;
++            this.name = name;
++            this.start = start;
++            this.cpuTicks = cpuTicks;
++        }
++    }
++
++    static Task readTask(File stat, int id) {
++        String line = readLine(stat);
++        if (line == null) return null;
++        int open = line.indexOf('(');
++        int close = line.lastIndexOf(')');
++        if (open < 0 || close <= open || close + 2 >= line.length()) return null;
++        String[] fields = line.substring(close + 2).split(" +");
++        if (fields.length < 20) return null;
++        try {
++            return new Task(id, Integer.parseInt(fields[1]), fields[0].charAt(0),
++                    line.substring(open + 1, close), Long.parseLong(fields[19]),
++                    Long.parseLong(fields[11]) + Long.parseLong(fields[12]));
++        }
++        catch (NumberFormatException e) {
++            return null;
++        }
++    }
++
++    private static String readLine(File file) {
++        try (BufferedReader reader = new BufferedReader(new FileReader(file))) {
++            return reader.readLine();
++        }
++        catch (IOException | SecurityException e) {
++            return null;
++        }
++    }
++
++    static List<Task> ownedTasks() {
++        List<Task> tasks = new ArrayList<>();
++        File[] entries = new File("/proc").listFiles();
++        if (entries == null) return tasks;
++        int uid = android.os.Process.myUid();
++        for (File entry : entries) {
++            String name = entry.getName();
++            if (name.isEmpty() || name.charAt(0) < '0' || name.charAt(0) > '9') continue;
++            try {
++                int id = Integer.parseInt(name);
++                if (Os.stat(entry.getPath()).st_uid != uid) continue;
++                Task task = readTask(new File(entry, "stat"), id);
++                if (task != null && task.state != 'Z' && task.state != 'X') tasks.add(task);
++            }
++            catch (ErrnoException | NumberFormatException ignored) {}
++        }
++        return tasks;
++    }
++
++    static long[] maximumFrequencies() {
++        long[] frequencies = new long[Long.SIZE];
++        for (int cpu = 0; cpu < frequencies.length; cpu++) {
++            frequencies[cpu] = frequency(cpu, "cpuinfo_max_freq");
++            if (frequencies[cpu] == 0) frequencies[cpu] = frequency(cpu, "scaling_max_freq");
++        }
++        return frequencies;
++    }
++
++    static long lowestFrequencyCore(long mask, long[] frequencies) {
++        int selected = -1;
++        for (int cpu = 0; cpu < frequencies.length; cpu++) {
++            if ((mask & (1L << cpu)) == 0 || frequencies[cpu] <= 0) continue;
++            if (selected == -1 || frequencies[cpu] < frequencies[selected]) selected = cpu;
++        }
++        return selected == -1 ? 0 : (1L << selected);
++    }
++
++    private static long frequency(int cpu, String filename) {
++        String value = readLine(new File("/sys/devices/system/cpu/cpu" + cpu + "/cpufreq/" + filename));
++        try {
++            return value == null ? 0 : Long.parseLong(value.trim());
++        }
++        catch (NumberFormatException e) {
++            return 0;
++        }
++    }
++
++    public static String preferredCores(int processors) {
++        long available = getAffinity(android.os.Process.myTid());
++        if (processors < Long.SIZE) available &= (1L << processors) - 1;
++        if (available == 0) available = (1L << Math.min(processors, 2)) - 1;
++        long[] frequencies = maximumFrequencies();
++        long first = lowestFrequencyCore(available, frequencies);
++        if (first == 0) first = Long.lowestOneBit(available);
++        long rest = available & ~first;
++        long second = lowestFrequencyCore(rest, frequencies);
++        if (second == 0) second = Long.lowestOneBit(rest);
++        return (second == 0 ? Integer.toString(Long.numberOfTrailingZeros(first))
++                : Long.numberOfTrailingZeros(first) + "," + Long.numberOfTrailingZeros(second));
++    }
++
++    public static String frequencies() {
++        long[] maximum = maximumFrequencies();
++        StringBuilder text = new StringBuilder();
++        for (int cpu = 0; cpu < maximum.length; cpu++) {
++            if (maximum[cpu] == 0) continue;
++            if (text.length() > 0) text.append(", ");
++            text.append("CPU").append(cpu).append(' ')
++                .append(frequency(cpu, "scaling_cur_freq")).append('/').append(maximum[cpu]);
++        }
++        return text.length() == 0 ? "unavailable" : text + " kHz (current/max; 0 = unavailable)";
++    }
++
++    public static String diagnostics() {
++        StringBuilder result = new StringBuilder();
++        long tickRate = Os.sysconf(OsConstants._SC_CLK_TCK);
++        for (Task task : ownedTasks()) {
++            String name = task.name.toLowerCase(java.util.Locale.ROOT);
++            if (!name.contains("wine") && !name.contains(".exe") && !name.contains("box64")) continue;
++            if (result.length() > 0) result.append('\n');
++            String prefix = "/proc/" + task.id + "/";
++            long rss = ProcessHelper.getMemoryUsage(task.id);
++            String pss = "unavailable";
++            try (BufferedReader reader = new BufferedReader(new FileReader(prefix + "smaps_rollup"))) {
++                String line;
++                while ((line = reader.readLine()) != null) {
++                    if (line.startsWith("Pss:")) {
++                        pss = line.substring(4).trim();
++                        break;
++                    }
++                }
++            }
++            catch (IOException | SecurityException ignored) {}
++            result.append(task.name).append(" pid=").append(task.id)
++                .append(" CPU=").append(tickRate > 0 ? task.cpuTicks * 1000 / tickRate : -1).append(" ms")
++                .append(" RSS=").append(rss > 0 ? (rss >> 10) + " kB" : "unavailable")
++                .append(" PSS=").append(pss).append(" oom_score_adj=")
++                .append(readLine(new File(prefix + "oom_score_adj")));
++        }
++        return result.length() == 0 ? "(no guest processes visible)" : result.toString();
++    }
++}
+diff --git a/app/src/main/java/com/winlator/services/ForegroundService.java b/app/src/main/java/com/winlator/services/ForegroundService.java
+index d234462..a48a7e4 100644
+--- a/app/src/main/java/com/winlator/services/ForegroundService.java
++++ b/app/src/main/java/com/winlator/services/ForegroundService.java
+@@ -89,6 +89,8 @@ public class ForegroundService extends Service {
+         isSessionInBackground = true;
+         Log.d(TAG, "onPauseSession");
+         updateForegroundState(ctx);
++        ForegroundService service = instance;
++        if (service != null && isScreenLocked) service.acquireWakeLock();
+     }
+ 
+     public static void onResumeSession(Context ctx) {
+@@ -269,6 +271,7 @@ public class ForegroundService extends Service {
+             stopSelf();
+             serviceRunning.set(false);
+         }
++        if (isScreenLocked) acquireWakeLock();
+         return START_NOT_STICKY;
+     }
+ 
+@@ -384,8 +387,8 @@ public class ForegroundService extends Service {
+         return svc.getString(R.string.fgs_notification_content_else);
+     }
+ 
+-    private void acquireWakeLock() {
+-        if (wakeLock == null) return;
++    private synchronized void acquireWakeLock() {
++        if (!sessionActive.get() || !isSessionInBackground || wakeLock == null) return;
+         if (prefs == null) return;
+         if (!prefs.getBoolean(PREF_USE_WAKELOCK, false)) return;
+         if (!wakeLock.isHeld()) {
+@@ -394,7 +397,7 @@ public class ForegroundService extends Service {
+         }
+     }
+ 
+-    private void releaseWakeLock() {
++    private synchronized void releaseWakeLock() {
+         if (wakeLock != null && wakeLock.isHeld()) {
+             wakeLock.release();
+             Log.d(TAG, "WakeLock released");
+diff --git a/app/src/main/java/com/winlator/xenvironment/components/ALSAServerComponent.java b/app/src/main/java/com/winlator/xenvironment/components/ALSAServerComponent.java
+index 28d53cc..dbd54b3 100644
+--- a/app/src/main/java/com/winlator/xenvironment/components/ALSAServerComponent.java
++++ b/app/src/main/java/com/winlator/xenvironment/components/ALSAServerComponent.java
+@@ -10,22 +10,26 @@ import com.winlator.xenvironment.EnvironmentComponent;
+ public class ALSAServerComponent extends EnvironmentComponent {
+     private XConnectorEpoll connector;
+     private final UnixSocketConfig socketConfig;
+-    private final ALSAClient.Options options;
++    private final ALSAClientConnectionHandler connectionHandler;
+ 
+     public ALSAServerComponent(UnixSocketConfig socketConfig, ALSAClient.Options options) {
+         this.socketConfig = socketConfig;
+-        this.options = options;
++        this.connectionHandler = new ALSAClientConnectionHandler(options);
+     }
+ 
+     @Override
+     public void start() {
+         if (connector != null) return;
+         ALSAClient.assignFramesPerBuffer(environment.getContext());
+-        connector = new XConnectorEpoll(socketConfig, new ALSAClientConnectionHandler(options), new ALSARequestHandler());
++        connector = new XConnectorEpoll(socketConfig, connectionHandler, new ALSARequestHandler());
+         connector.setMultithreadedClients(true);
+         connector.start();
+     }
+ 
++    public void setBackgroundMuted(boolean muted) {
++        connectionHandler.setBackgroundMuted(muted);
++    }
++
+     @Override
+     public void stop() {
+         if (connector != null) {
+diff --git a/app/src/main/java/com/winlator/xenvironment/components/GuestProgramLauncherComponent.java b/app/src/main/java/com/winlator/xenvironment/components/GuestProgramLauncherComponent.java
+index 84c4702..2f5beaa 100644
+--- a/app/src/main/java/com/winlator/xenvironment/components/GuestProgramLauncherComponent.java
++++ b/app/src/main/java/com/winlator/xenvironment/components/GuestProgramLauncherComponent.java
+@@ -51,6 +51,12 @@ public class GuestProgramLauncherComponent extends EnvironmentComponent {
+         }
+     }
+ 
++    public int getPid() {
++        synchronized (lock) {
++            return pid;
++        }
++    }
++
+     public Callback<Integer> getTerminationCallback() {
+         return terminationCallback;
+     }
+diff --git a/app/src/main/java/com/winlator/xenvironment/components/PulseAudioComponent.java b/app/src/main/java/com/winlator/xenvironment/components/PulseAudioComponent.java
+index e99a237..6e3304f 100644
+--- a/app/src/main/java/com/winlator/xenvironment/components/PulseAudioComponent.java
++++ b/app/src/main/java/com/winlator/xenvironment/components/PulseAudioComponent.java
+@@ -18,6 +18,27 @@ public class PulseAudioComponent extends EnvironmentComponent {
+     private float volume = AudioDriverConfigDialog.DEFAULT_VOLUME;
+     private byte performanceMode = AudioDriverConfigDialog.DEFAULT_PERFORMANCE_MODE;
+     private static final Object lock = new Object();
++    private boolean backgroundSuspended;
++
++    static {
++        System.loadLibrary("winlator");
++    }
++
++    private static native boolean suspendOutput(String address, boolean suspend);
++
++    public void setBackgroundMuted(boolean muted) {
++        int current;
++        synchronized (lock) {
++            if (pid < 0 || (!muted && !backgroundSuspended)) return;
++            current = pid;
++        }
++        boolean changed = suspendOutput("unix:" + socketConfig.path, muted);
++        synchronized (lock) {
++            // A timed-out request may still have reached the server; request resume on return.
++            if (pid == current) backgroundSuspended = muted || !changed;
++        }
++        if (!changed) android.util.Log.w("PulseAudio", "Could not confirm changing the background audio state");
++    }
+ 
+     public PulseAudioComponent(UnixSocketConfig socketConfig) {
+         this.socketConfig = socketConfig;
+@@ -37,6 +58,7 @@ public class PulseAudioComponent extends EnvironmentComponent {
+             if (pid != -1) {
+                 Process.killProcess(pid);
+                 pid = -1;
++                backgroundSuspended = false;
+             }
+         }
+     }
+diff --git a/app/src/main/res/layout/container_detail_fragment.xml b/app/src/main/res/layout/container_detail_fragment.xml
+index bd67ab5..6a0c050 100644
+--- a/app/src/main/res/layout/container_detail_fragment.xml
++++ b/app/src/main/res/layout/container_detail_fragment.xml
+@@ -24,6 +24,24 @@
+                 android:id="@+id/ETName"
+                 android:inputType="textCapSentences" />
+ 
++            <Button
++                android:id="@+id/BTHotAProfile"
++                android:layout_width="wrap_content"
++                android:layout_height="wrap_content"
++                android:text="@string/hota_profile" />
++
++            <CheckBox
++                android:id="@+id/CBHotAGdiOnly"
++                android:layout_width="wrap_content"
++                android:layout_height="wrap_content"
++                android:text="@string/hota_gdi_only" />
++
++            <CheckBox
++                android:id="@+id/CBHotADynacache"
++                android:layout_width="wrap_content"
++                android:layout_height="wrap_content"
++                android:text="@string/hota_dynacache" />
++
+             <LinearLayout
+                 android:layout_width="match_parent"
+                 android:layout_height="wrap_content"
+diff --git a/app/src/main/res/layout/game_saves_dialog.xml b/app/src/main/res/layout/game_saves_dialog.xml
+new file mode 100644
+index 0000000..0364566
+--- /dev/null
++++ b/app/src/main/res/layout/game_saves_dialog.xml
+@@ -0,0 +1,47 @@
++<?xml version="1.0" encoding="utf-8"?>
++<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
++    android:layout_width="match_parent"
++    android:layout_height="wrap_content">
++    <LinearLayout
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:orientation="vertical"
++        android:padding="20dp">
++        <TextView
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:labelFor="@+id/ETGameSaveSource"
++            android:text="@string/game_saves_source" />
++        <EditText
++            style="@style/EditText"
++            android:id="@id/ETGameSaveSource"
++            android:hint="@string/game_saves_source_hint"
++            android:inputType="textVisiblePassword"
++            android:singleLine="true" />
++        <TextView
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:labelFor="@+id/ETGameSaveDestination"
++            android:text="@string/game_saves_destination" />
++        <EditText
++            style="@style/EditText"
++            android:id="@id/ETGameSaveDestination"
++            android:inputType="textVisiblePassword"
++            android:singleLine="true" />
++        <TextView
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:labelFor="@+id/ETGameSaveExtensions"
++            android:text="@string/game_saves_extensions" />
++        <EditText
++            style="@style/EditText"
++            android:id="@id/ETGameSaveExtensions"
++            android:inputType="textVisiblePassword"
++            android:singleLine="true" />
++        <Button
++            android:id="@+id/BTGameSaveSettings"
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:text="@string/game_saves_store_paths" />
++    </LinearLayout>
++</ScrollView>
+diff --git a/app/src/main/res/layout/settings_fragment.xml b/app/src/main/res/layout/settings_fragment.xml
+index 294c310..1613ef2 100644
+--- a/app/src/main/res/layout/settings_fragment.xml
++++ b/app/src/main/res/layout/settings_fragment.xml
+@@ -442,6 +442,38 @@
+                         android:text="@string/keep_running_in_background"
+                         android:tooltipText="@string/keep_running_in_background_tooltip" />
+ 
++                    <CheckBox
++                        android:id="@+id/CBMinResourcesInBackground"
++                        android:layout_width="wrap_content"
++                        android:layout_height="wrap_content"
++                        android:layout_marginStart="24dp"
++                        android:text="@string/background_min_resources" />
++
++                    <LinearLayout
++                        android:id="@+id/LLBackgroundMinResourcesOptions"
++                        android:layout_width="match_parent"
++                        android:layout_height="wrap_content"
++                        android:layout_marginStart="32dp"
++                        android:orientation="vertical">
++
++                        <CheckBox
++                            android:id="@+id/CBMuteBackgroundGame"
++                            android:layout_width="wrap_content"
++                            android:layout_height="wrap_content"
++                            android:text="@string/background_mute_audio" />
++
++                        <TextView
++                            android:layout_width="wrap_content"
++                            android:layout_height="wrap_content"
++                            android:labelFor="@+id/SBackgroundCpuDuty"
++                            android:text="@string/background_cpu_duty" />
++
++                        <Spinner
++                            style="@style/ComboBox"
++                            android:id="@id/SBackgroundCpuDuty"
++                            android:layout_width="match_parent" />
++                    </LinearLayout>
++
+                     <CheckBox
+                         android:id="@+id/CBShowDiagnosticsOnStart"
+                         android:layout_width="wrap_content"
+diff --git a/app/src/main/res/menu/container_popup_menu.xml b/app/src/main/res/menu/container_popup_menu.xml
+index e5269d8..13d1099 100644
+--- a/app/src/main/res/menu/container_popup_menu.xml
++++ b/app/src/main/res/menu/container_popup_menu.xml
+@@ -1,6 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <menu xmlns:android="http://schemas.android.com/apk/res/android">
+     <item android:id="@+id/menu_item_file_manager" android:title="@string/file_manager" android:icon="@drawable/icon_popup_menu_file_manager" android:iconTint="?attr/colorAccent" />
++    <item android:id="@id/menu_item_game_saves" android:title="@string/game_saves" android:icon="@drawable/icon_popup_menu_file_manager" android:iconTint="?attr/colorAccent" />
+     <item android:id="@+id/menu_item_edit" android:title="@string/edit" android:icon="@drawable/icon_popup_menu_edit" android:iconTint="?attr/colorAccent" />
+     <item android:id="@+id/menu_item_duplicate" android:title="@string/duplicate" android:icon="@drawable/icon_popup_menu_duplicate" android:iconTint="?attr/colorAccent" />
+     <item android:id="@+id/menu_item_remove" android:title="@string/remove" android:icon="@drawable/icon_popup_menu_remove" android:iconTint="?attr/colorAccent" />
+diff --git a/app/src/main/res/menu/xserver_menu.xml b/app/src/main/res/menu/xserver_menu.xml
+index 81fd492..ad0e5bf 100644
+--- a/app/src/main/res/menu/xserver_menu.xml
++++ b/app/src/main/res/menu/xserver_menu.xml
+@@ -12,6 +12,7 @@
+         <item android:icon="@drawable/icon_pip_mode" android:id="@+id/menu_item_pip_mode" android:title="@string/pip_mode" />
+         <item android:icon="@drawable/icon_debug" android:id="@+id/menu_item_logs" android:title="@string/logs" />
+         <item android:icon="@drawable/icon_help" android:id="@+id/menu_item_touchpad_help" android:title="@string/touchpad_help" />
++        <item android:icon="@drawable/icon_popup_menu_file_manager" android:id="@+id/menu_item_game_saves" android:title="@string/game_saves" />
+         <item android:icon="@drawable/icon_exit" android:id="@+id/menu_item_exit" android:title="@string/exit" />
+     </group>
+ </menu>
+diff --git a/app/src/main/res/values-ru/strings.xml b/app/src/main/res/values-ru/strings.xml
+index 1f18911..f4bfd78 100644
+--- a/app/src/main/res/values-ru/strings.xml
++++ b/app/src/main/res/values-ru/strings.xml
+@@ -319,4 +319,30 @@
+     <string name="stylus_scroll_step">Шаг прокрутки карты (сдвиг пера на одно нажатие)</string>
+     <string name="show_diagnostics_on_start">Показывать окно диагностики при запуске</string>
+     <string name="show_diagnostics_on_start_tooltip">Отчёт с причинами последних завершений и настройками, влияющими на работу в фоне. Файл отчёта в «Загрузках» пишется в любом случае.</string>
++    <string name="background_min_resources">Использовать минимальные ресурсы, если в фоне</string>
++    <string name="background_mute_audio">Приостанавливать вывод звука в фоне</string>
++    <string name="background_cpu_duty">Доля процессорного времени игры в фоне</string>
++    <string name="background_cpu_duty_unlimited">Без ограничения времени</string>
++    <string name="hota_profile">Применить профиль HoMM3 / HotA</string>
++    <string name="hota_profile_resolution">Выберите разрешение как в HD Launcher</string>
++    <string name="hota_gdi_only">Не запускать дополнительные 3D-серверы с WineD3D + GDI</string>
++    <string name="hota_dynacache">Включить дисковый кеш Box64</string>
++    <string name="guest_background_ended">Игра завершилась в фоне</string>
++    <string name="guest_background_exit_status">Код завершения: %1$d</string>
++    <string name="game_saves">Сохранения игры</string>
++    <string name="game_saves_source">Папка сохранений на C:</string>
++    <string name="game_saves_source_hint">C:\\Games\\HotA\\Games</string>
++    <string name="game_saves_destination">Папка назначения на D:</string>
++    <string name="game_saves_extensions">Расширения файлов сохранений</string>
++    <string name="game_saves_store_paths">Сохранить настройки</string>
++    <string name="game_saves_copy">Копировать последнее</string>
++    <string name="game_saves_share">Поделиться последним</string>
++    <string name="game_saves_copied">Скопировано на D: %1$s</string>
++    <string name="game_saves_invalid_source">Введите путь к папке, начиная с C:\\</string>
++    <string name="game_saves_invalid_destination">Укажите папку на D:\\, подключённом к общей памяти Android.</string>
++    <string name="game_saves_invalid_extensions">Введите расширения сохранений через запятую.</string>
++    <string name="game_saves_missing_source">Папка на C: не найдена.</string>
++    <string name="game_saves_none">В папке нет файлов с указанными расширениями.</string>
++    <string name="game_saves_busy">Игра ещё записывает сохранение. Повторите после окончания записи.</string>
++    <string name="game_saves_export_error">Не удалось перенести сохранение. Проверьте диск D: и разрешение Android на доступ к файлам.</string>
+ </resources>
+\ No newline at end of file
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index c893187..1135d9f 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -377,4 +377,30 @@
+     <string name="stylus_scroll_step">Map scroll step (pen movement per key press)</string>
+     <string name="show_diagnostics_on_start">Show the diagnostics window on start</string>
+     <string name="show_diagnostics_on_start_tooltip">Report with the reasons of the last process exits and background-related settings. The report file in Downloads is written either way.</string>
++    <string name="background_min_resources">Use minimal resources in the background</string>
++    <string name="background_mute_audio">Pause audio output in the background</string>
++    <string name="background_cpu_duty">CPU time available to the game in the background</string>
++    <string name="background_cpu_duty_unlimited">No time limit</string>
++    <string name="hota_profile">Apply HoMM3 / HotA profile</string>
++    <string name="hota_profile_resolution">Match the resolution in HD Launcher</string>
++    <string name="hota_gdi_only">Skip extra 3D servers with WineD3D + GDI</string>
++    <string name="hota_dynacache">Enable the Box64 disk cache</string>
++    <string name="guest_background_ended">The game ended in the background</string>
++    <string name="guest_background_exit_status">Exit code: %1$d</string>
++    <string name="game_saves">Game saves</string>
++    <string name="game_saves_source">Source folder on C:</string>
++    <string name="game_saves_source_hint">C:\\Games\\HotA\\Games</string>
++    <string name="game_saves_destination">Destination folder on D:</string>
++    <string name="game_saves_extensions">Save file extensions</string>
++    <string name="game_saves_store_paths">Save settings</string>
++    <string name="game_saves_copy">Copy latest</string>
++    <string name="game_saves_share">Share latest</string>
++    <string name="game_saves_copied">Copied to D: %1$s</string>
++    <string name="game_saves_invalid_source">Enter a folder path starting with C:\\</string>
++    <string name="game_saves_invalid_destination">Choose a folder on D:\\ mapped to shared Android storage.</string>
++    <string name="game_saves_invalid_extensions">Enter one or more save extensions separated by commas.</string>
++    <string name="game_saves_missing_source">The folder on C: was not found.</string>
++    <string name="game_saves_none">No save files with these extensions were found.</string>
++    <string name="game_saves_busy">The game is writing this save. Try again when it finishes.</string>
++    <string name="game_saves_export_error">Could not export the save. Check the D: mapping and Android storage permission.</string>
+ </resources>
+\ No newline at end of file
+diff --git a/app/src/main/res/xml/file_paths.xml b/app/src/main/res/xml/file_paths.xml
+index d386671..3d16145 100644
+--- a/app/src/main/res/xml/file_paths.xml
++++ b/app/src/main/res/xml/file_paths.xml
+@@ -1,4 +1,5 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <paths xmlns:android="http://schemas.android.com/apk/res/android">
+     <files-path name="files" path="." />
++    <cache-path name="game_saves" path="shared-game-saves/" />
+ </paths>
+\ No newline at end of file
