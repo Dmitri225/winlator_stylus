@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Winlator CI Check <ci@example.invalid>
+Date: Wed, 9 Dec 2026 15:16:26 +0100
+Subject: [PATCH] Rename the Russian finger tap setting
+
+---
+ app/src/main/res/values-ru/strings.xml | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/app/src/main/res/values-ru/strings.xml b/app/src/main/res/values-ru/strings.xml
+index bcb3b62..1f18911 100644
+--- a/app/src/main/res/values-ru/strings.xml
++++ b/app/src/main/res/values-ru/strings.xml
+@@ -313,7 +313,7 @@
+     <string name="stylus_drag_left_button">Перетаскивание с левой кнопкой</string>
+     <string name="stylus_drag_scroll_keys">Прокрутка карты (Ctrl+стрелки)</string>
+     <string name="stylus_drag_scroll_keys_inverted">Прокрутка карты, инверсия</string>
+-    <string name="sync_cursor_on_finger_tap">Сначала синхронизировать курсор мыши при тапе пальцем</string>
++    <string name="sync_cursor_on_finger_tap">Клик при тапе - в точке пальца</string>
+     <string name="finger_long_press_rmb">Длинный тап пальцем = ПКМ</string>
+     <string name="stretch_fullscreen">Полный экран: растягивать игру на весь дисплей (без сохранения пропорций)</string>
+     <string name="stylus_scroll_step">Шаг прокрутки карты (сдвиг пера на одно нажатие)</string>
