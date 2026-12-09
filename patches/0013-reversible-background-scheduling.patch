@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@example.invalid>
+Date: Wed, 9 Dec 2026 16:22:59 +0100
+Subject: [PATCH] Restore reversible scheduling and keep guest startup off the
+ UI thread
+
+---
+ app/src/main/cpp/winlator/src/guest_cpu.c     | 14 ++++++
+ .../com/winlator/XServerDisplayActivity.java  |  3 +-
+ .../contentdialog/GameSavesDialog.java        |  4 +-
+ .../winlator/core/BackgroundGuestPolicy.java  | 47 ++++++++++++-------
+ .../main/java/com/winlator/core/GuestCpu.java |  6 +++
+ 5 files changed, 55 insertions(+), 19 deletions(-)
+
+diff --git a/app/src/main/cpp/winlator/src/guest_cpu.c b/app/src/main/cpp/winlator/src/guest_cpu.c
+index 4712c1a..f55216f 100644
+--- a/app/src/main/cpp/winlator/src/guest_cpu.c
++++ b/app/src/main/cpp/winlator/src/guest_cpu.c
+@@ -24,3 +24,17 @@ JNIEXPORT jboolean JNICALL Java_com_winlator_core_GuestCpu_setAffinity(JNIEnv *e
+     }
+     return sched_setaffinity(tid, sizeof(set), &set) == 0;
+ }
++
++#ifndef SCHED_BATCH
++#define SCHED_BATCH 3
++#endif
++
++JNIEXPORT jint JNICALL Java_com_winlator_core_GuestCpu_getSchedulingPolicy(JNIEnv *env, jclass type, jint tid) {
++    return sched_getscheduler(tid);
++}
++
++JNIEXPORT jboolean JNICALL Java_com_winlator_core_GuestCpu_setBatchScheduling(JNIEnv *env, jclass type, jint tid,
++        jboolean enabled) {
++    struct sched_param params = { .sched_priority = 0 };
++    return sched_setscheduler(tid, enabled ? SCHED_BATCH : SCHED_OTHER, &params) == 0;
++}
+diff --git a/app/src/main/java/com/winlator/XServerDisplayActivity.java b/app/src/main/java/com/winlator/XServerDisplayActivity.java
+index 811b720..0b46edc 100644
+--- a/app/src/main/java/com/winlator/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/XServerDisplayActivity.java
+@@ -665,13 +665,14 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
+             overrideEnvVars = null;
+         }
+         session.startEnvironmentComponents();
++        winHandler.start();
+         runOnUiThread(() -> {
+             if (isDestroyed() || isFinishing() || closingSession) {
++                winHandler.stop();
+                 session.stopEnvironmentComponents();
+                 return;
+             }
+             environment = session;
+-            winHandler.start();
+             if (container != null && isKeepRunningInBackground()
+                     && preferences.getBoolean(BackgroundGuestPolicy.ENABLED, false)) {
+                 boolean mute = preferences.getBoolean(BackgroundGuestPolicy.MUTE, true);
+diff --git a/app/src/main/java/com/winlator/contentdialog/GameSavesDialog.java b/app/src/main/java/com/winlator/contentdialog/GameSavesDialog.java
+index 458cd40..23e8641 100644
+--- a/app/src/main/java/com/winlator/contentdialog/GameSavesDialog.java
++++ b/app/src/main/java/com/winlator/contentdialog/GameSavesDialog.java
+@@ -15,6 +15,7 @@ import androidx.core.content.FileProvider;
+ 
+ import com.winlator.R;
+ import com.winlator.container.Container;
++import com.winlator.container.ContainerManager;
+ import com.winlator.container.Drive;
+ import com.winlator.core.FileUtils;
+ import com.winlator.core.GameSaveTransfer;
+@@ -32,7 +33,8 @@ public final class GameSavesDialog {
+ 
+     public GameSavesDialog(Activity activity, Container container) {
+         this.activity = activity;
+-        this.container = container;
++        Container saved = new ContainerManager(activity).getContainerById(container.id);
++        this.container = saved != null ? saved : container;
+     }
+ 
+     public void show() {
+diff --git a/app/src/main/java/com/winlator/core/BackgroundGuestPolicy.java b/app/src/main/java/com/winlator/core/BackgroundGuestPolicy.java
+index c2baa4e..153db66 100644
+--- a/app/src/main/java/com/winlator/core/BackgroundGuestPolicy.java
++++ b/app/src/main/java/com/winlator/core/BackgroundGuestPolicy.java
+@@ -40,6 +40,7 @@ public final class BackgroundGuestPolicy {
+     private final Map<Integer, Limits> original = new HashMap<>();
+     private long[] frequencies;
+     private boolean active;
++    private volatile boolean requested;
+     private volatile boolean closed;
+ 
+     private static final class Limits {
+@@ -48,13 +49,15 @@ public final class BackgroundGuestPolicy {
+         final long oldMask;
+         final long limitedMask;
+         final long appliedAt;
++        final boolean batch;
+ 
+-        Limits(int pid, long start, long oldMask, long limitedMask, long appliedAt) {
++        Limits(int pid, long start, long oldMask, long limitedMask, long appliedAt, boolean batch) {
+             this.pid = pid;
+             this.start = start;
+             this.oldMask = oldMask;
+             this.limitedMask = limitedMask;
+             this.appliedAt = appliedAt;
++            this.batch = batch;
+         }
+     }
+ 
+@@ -68,13 +71,14 @@ public final class BackgroundGuestPolicy {
+     }
+ 
+     public void setActive(boolean enabled) {
++        requested = enabled;
+         if (!closed) worker.post(() -> {
+-            if (closed || active == enabled) return;
++            if (closed || requested != enabled || active == enabled) return;
+             active = enabled;
+             if (enabled) {
+                 frequencies = GuestCpu.maximumFrequencies();
+                 refresh.run();
+-                mute.accept(true);
++                if (requested) mute.accept(true);
+                 if (duty < 100) worker.postDelayed(suspend, WINDOW_MS * duty / 100);
+                 Diagnostics.event(context, "background resource mode on; CPU duty " + duty + "%; " + GuestCpu.frequencies());
+             }
+@@ -96,7 +100,7 @@ public final class BackgroundGuestPolicy {
+ 
+     private final Runnable refresh = new Runnable() {
+         @Override public void run() {
+-            if (!active || closed) return;
++            if (!active || !requested || closed) return;
+             collectGuests();
+             original.entrySet().removeIf(entry -> !sameThread(entry.getValue().pid, entry.getKey(), entry.getValue().start));
+             for (Task process : guests.values()) applyLimits(process);
+@@ -143,23 +147,29 @@ public final class BackgroundGuestPolicy {
+         for (Task task : threads(process.id)) {
+             if (original.containsKey(task.id)) continue;
+             long mask = GuestCpu.getAffinity(task.id);
++            int scheduling = GuestCpu.getSchedulingPolicy(task.id);
+             Limits donor = original.get(task.id == process.id ? process.parent : process.id);
+-            if (inheritsMask(task, mask, donor)) {
+-                original.put(task.id, new Limits(process.id, task.start, donor.oldMask,
+-                        donor.limitedMask, donor.appliedAt));
+-                continue;
++            boolean inherits = inheritsLimits(task, donor);
++            long priorMask = inherits && mask == donor.limitedMask ? donor.oldMask : mask;
++            long limitedMask = 0;
++            if (priorMask != mask) limitedMask = mask;
++            else {
++                long lowest = GuestCpu.lowestFrequencyCore(mask, frequencies);
++                if (lowest != 0 && lowest != mask && GuestCpu.setAffinity(task.id, lowest)) limitedMask = lowest;
+             }
+-            long lowest = GuestCpu.lowestFrequencyCore(mask, frequencies);
+-            if (lowest != 0 && lowest != mask && GuestCpu.setAffinity(task.id, lowest)) {
+-                original.put(task.id, new Limits(process.id, task.start, mask, lowest,
+-                        SystemClock.elapsedRealtime() * TICKS_PER_SECOND / 1000));
++            // Batch scheduling reduces interactive boosts and can be reverted without raising nice.
++            boolean batch = inherits && donor.batch && scheduling == GuestCpu.SCHED_BATCH;
++            if (!batch && scheduling == GuestCpu.SCHED_OTHER) batch = GuestCpu.setBatchScheduling(task.id, true);
++            if (limitedMask != 0 || batch) {
++                long tick = SystemClock.elapsedRealtime() * TICKS_PER_SECOND / 1000;
++                original.put(task.id, new Limits(process.id, task.start, priorMask, limitedMask, tick, batch));
+             }
+         }
+     }
+ 
+     private final Runnable suspend = new Runnable() {
+         @Override public void run() {
+-            if (!active || closed) return;
++            if (!active || !requested || closed) return;
+             for (Task process : guests.values()) {
+                 Task current = GuestCpu.readTask(new File("/proc/" + process.id + "/stat"), process.id);
+                 if (current != null && current.start == process.start && current.state != 'T'
+@@ -197,7 +207,7 @@ public final class BackgroundGuestPolicy {
+ 
+             for (Task task : threads(process.id)) {
+                 Limits donor = original.get(task.id == process.id ? process.parent : process.id);
+-                if (!original.containsKey(task.id) && inheritsMask(task, GuestCpu.getAffinity(task.id), donor)) {
++                if (!original.containsKey(task.id) && inheritsLimits(task, donor)) {
+                     restoreThread(task.id, donor);
+                 }
+             }
+@@ -213,14 +223,17 @@ public final class BackgroundGuestPolicy {
+         mute.accept(false);
+     }
+ 
+-    private static boolean inheritsMask(Task task, long mask, Limits donor) {
+-        return donor != null && TICKS_PER_SECOND > 0 && task.start >= donor.appliedAt && mask == donor.limitedMask;
++    private static boolean inheritsLimits(Task task, Limits donor) {
++        return donor != null && TICKS_PER_SECOND > 0 && task.start >= donor.appliedAt;
+     }
+ 
+     private static void restoreThread(int tid, Limits saved) {
+-        if (GuestCpu.getAffinity(tid) == saved.limitedMask) {
++        if (saved.limitedMask != 0 && GuestCpu.getAffinity(tid) == saved.limitedMask) {
+             GuestCpu.setAffinity(tid, saved.oldMask);
+         }
++        if (saved.batch && GuestCpu.getSchedulingPolicy(tid) == GuestCpu.SCHED_BATCH) {
++            GuestCpu.setBatchScheduling(tid, false);
++        }
+     }
+ 
+     private static boolean sameThread(int pid, int tid, long start) {
+diff --git a/app/src/main/java/com/winlator/core/GuestCpu.java b/app/src/main/java/com/winlator/core/GuestCpu.java
+index 26bb2bd..7dd0350 100644
+--- a/app/src/main/java/com/winlator/core/GuestCpu.java
++++ b/app/src/main/java/com/winlator/core/GuestCpu.java
+@@ -20,6 +20,12 @@ public final class GuestCpu {
+ 
+     static native long getAffinity(int tid);
+     static native boolean setAffinity(int tid, long mask);
++    static native int getSchedulingPolicy(int tid);
++    static native boolean setBatchScheduling(int tid, boolean enabled);
++
++    static final int SCHED_OTHER = 0;
++    static final int SCHED_BATCH = 3;
++
+     static final class Task {
+         final int id;
+         final int parent;
