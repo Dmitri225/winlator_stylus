@@ -1,0 +1,211 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@example.invalid>
+Date: Thu, 10 Dec 2026 10:32:30 +0100
+Subject: [PATCH] Keep ALSA PCM writes inside the shared mapping and staging
+ buffer
+
+---
+ .../com/winlator/alsaserver/ALSAClient.java   | 21 +++--
+ .../alsaserver/ALSARequestHandler.java        | 81 ++++++++++++++-----
+ .../components/ALSAServerComponent.java       |  2 +-
+ 3 files changed, 74 insertions(+), 30 deletions(-)
+
+diff --git a/app/src/main/java/com/winlator/alsaserver/ALSAClient.java b/app/src/main/java/com/winlator/alsaserver/ALSAClient.java
+index 459f69a..5420516 100644
+--- a/app/src/main/java/com/winlator/alsaserver/ALSAClient.java
++++ b/app/src/main/java/com/winlator/alsaserver/ALSAClient.java
+@@ -35,8 +35,9 @@ public class ALSAClient {
+     private int position;
+     private int bufferSize;
+     private byte frameBytes;
+-    private short previousUnderrunCount = 0;
+-    private int bufferCapacity;
++    private int previousUnderrunCount;
++    private int trackBufferFrames;
++    private int trackCapacityFrames;
+     private ByteBuffer sharedBuffer;
+     private ByteBuffer auxBuffer;
+     protected final Options options;
+@@ -77,6 +78,7 @@ public class ALSAClient {
+         if (sharedBuffer != null) {
+             SysVSharedMemory.unmapSHMSegment(sharedBuffer, sharedBuffer.capacity());
+             sharedBuffer = null;
++            auxBuffer = null;
+         }
+ 
+         if (audioTrack != null) {
+@@ -126,7 +128,8 @@ public class ALSAClient {
+             .setBufferSizeInBytes(getBufferSizeInBytes())
+             .build();
+ 
+-        bufferCapacity = audioTrack.getBufferCapacityInFrames();
++        trackBufferFrames = audioTrack.getBufferSizeInFrames();
++        trackCapacityFrames = audioTrack.getBufferCapacityInFrames();
+         if (options.volume != 1.0f) audioTrack.setVolume(options.volume);
+         start();
+     }
+@@ -210,10 +213,11 @@ public class ALSAClient {
+ 
+     private void increaseBufferSizeIfUnderrunOccurs(AudioTrack track) {
+         int underrunCount = track.getUnderrunCount();
+-        if (underrunCount > previousUnderrunCount && bufferSize < bufferCapacity) {
+-            previousUnderrunCount = (short)underrunCount;
+-            bufferSize += framesPerBuffer;
+-            track.setBufferSizeInFrames(bufferSize);
++        if (underrunCount > previousUnderrunCount && trackBufferFrames < trackCapacityFrames) {
++            previousUnderrunCount = underrunCount;
++            int requestedFrames = Math.min(trackCapacityFrames, trackBufferFrames + framesPerBuffer);
++            int applied = track.setBufferSizeInFrames(requestedFrames);
++            if (applied > 0) trackBufferFrames = applied;
+         }
+     }
+ 
+@@ -243,7 +247,8 @@ public class ALSAClient {
+ 
+     public void setSharedBuffer(ByteBuffer sharedBuffer) {
+         if (sharedBuffer != null) {
+-            auxBuffer = ByteBuffer.allocateDirect(getBufferSizeInBytes()).order(ByteOrder.LITTLE_ENDIAN);
++            auxBuffer = ByteBuffer.allocateDirect(sharedBuffer.capacity() - BUFFER_OFFSET)
++                    .order(ByteOrder.LITTLE_ENDIAN);
+             this.sharedBuffer = sharedBuffer.order(ByteOrder.LITTLE_ENDIAN);
+         }
+         else {
+diff --git a/app/src/main/java/com/winlator/alsaserver/ALSARequestHandler.java b/app/src/main/java/com/winlator/alsaserver/ALSARequestHandler.java
+index 3aa41ea..fd01dbd 100644
+--- a/app/src/main/java/com/winlator/alsaserver/ALSARequestHandler.java
++++ b/app/src/main/java/com/winlator/alsaserver/ALSARequestHandler.java
+@@ -1,5 +1,10 @@
+ package com.winlator.alsaserver;
+ 
++import android.content.Context;
++import android.system.Os;
++import android.system.OsConstants;
++
++import com.winlator.core.Diagnostics;
+ import com.winlator.sysvshm.SysVSharedMemory;
+ import com.winlator.xconnector.ConnectedClient;
+ import com.winlator.xconnector.RequestHandler;
+@@ -10,9 +15,15 @@ import com.winlator.xconnector.XStreamLock;
+ 
+ import java.io.IOException;
+ import java.nio.ByteBuffer;
++import java.util.concurrent.atomic.AtomicInteger;
+ 
+ public class ALSARequestHandler implements RequestHandler {
+-    private int maxSHMemoryId = 0;
++    private final AtomicInteger nextSharedMemoryId = new AtomicInteger();
++    private final Context context;
++
++    public ALSARequestHandler(Context context) {
++        this.context = context.getApplicationContext();
++    }
+ 
+     @Override
+     public boolean handleRequest(ConnectedClient client) throws IOException {
+@@ -49,10 +60,20 @@ public class ALSARequestHandler implements RequestHandler {
+                 if (ALSAClient.USE_SHARED_MEMORY) createSharedMemory(alsaClient, outputStream);
+                 break;
+             case RequestCodes.WRITE:
++                if (requestLength < 0) throw rejectWrite("negative length " + requestLength);
+                 ByteBuffer sharedBuffer = alsaClient.getSharedBuffer();
+                 if (sharedBuffer != null) {
+-                    copySharedBuffer(alsaClient, requestLength, outputStream);
+-                    alsaClient.writeDataToTrack(alsaClient.getAuxBuffer());
++                    ByteBuffer pcm = alsaClient.getAuxBuffer();
++                    try {
++                        copySharedPcm(sharedBuffer, pcm, requestLength);
++                    }
++                    catch (IOException e) {
++                        throw rejectWrite(e.getMessage());
++                    }
++                    try (XStreamLock lock = outputStream.lock()) {
++                        outputStream.writeByte((byte)1);
++                    }
++                    alsaClient.writeDataToTrack(pcm);
+                     sharedBuffer.putInt(0, alsaClient.pointer());
+                 }
+                 else {
+@@ -82,34 +103,52 @@ public class ALSARequestHandler implements RequestHandler {
+         return true;
+     }
+ 
+-    private void copySharedBuffer(ALSAClient alsaClient, int requestLength, XOutputStream outputStream) throws IOException {
+-        ByteBuffer sharedBuffer = alsaClient.getSharedBuffer();
+-        ByteBuffer auxBuffer = alsaClient.getAuxBuffer();
++    private IOException rejectWrite(String reason) {
++        String message = "ALSA PCM write rejected; closing audio connection: " + reason;
++        Diagnostics.event(context, message);
++        return new IOException(message);
++    }
+ 
+-        auxBuffer.position(0).limit(requestLength);
+-        sharedBuffer.position(ALSAClient.BUFFER_OFFSET).limit(ALSAClient.BUFFER_OFFSET + requestLength);
+-        auxBuffer.put(sharedBuffer);
++    static void copySharedPcm(ByteBuffer shared, ByteBuffer pcm, int bytes) throws IOException {
++        int mappedPayload = shared.capacity() - ALSAClient.BUFFER_OFFSET;
++        if (bytes < 0 || bytes > mappedPayload || bytes > pcm.capacity()) {
++            throw new IOException("requested=" + bytes + " mapped=" + mappedPayload
++                    + " staging=" + pcm.capacity());
++        }
++        pcm.clear().limit(bytes);
++        shared.clear().position(ALSAClient.BUFFER_OFFSET).limit(ALSAClient.BUFFER_OFFSET + bytes);
++        pcm.put(shared);
++    }
+ 
+-        try (XStreamLock lock = outputStream.lock()) {
+-            outputStream.writeByte((byte)1);
++    static int sharedMemorySize(int payload, long pageSize) throws IOException {
++        if (payload <= 0 || pageSize <= 0 || pageSize > Integer.MAX_VALUE) {
++            throw new IOException("Invalid ALSA buffer or page size");
+         }
++        // The guest maps the negotiated size. The kernel rounds that mapping to whole pages.
++        // Back the full last page in the fd so both sides can use it without changing the protocol.
++        long size = (long)payload + ALSAClient.BUFFER_OFFSET;
++        long aligned = ((size + pageSize - 1) / pageSize) * pageSize;
++        if (aligned > Integer.MAX_VALUE) throw new IOException("ALSA shared buffer is too large");
++        return (int)aligned;
+     }
+ 
+     private void createSharedMemory(ALSAClient alsaClient, XOutputStream outputStream) throws IOException {
+-        int shmSize = alsaClient.getBufferSizeInBytes() + ALSAClient.BUFFER_OFFSET;
+-        int fd = SysVSharedMemory.createMemoryFd("alsa-shm"+(++maxSHMemoryId), shmSize);
++        int shmSize = sharedMemorySize(alsaClient.getBufferSizeInBytes(),
++                Os.sysconf(OsConstants._SC_PAGESIZE));
++        int fd = SysVSharedMemory.createMemoryFd("alsa-shm" + nextSharedMemoryId.incrementAndGet(), shmSize);
++        if (fd < 0) throw new IOException("Cannot allocate ALSA shared memory");
+ 
+-        if (fd >= 0) {
++        try {
+             ByteBuffer buffer = SysVSharedMemory.mapSHMSegment(fd, shmSize, 0, false);
+-            if (buffer != null) alsaClient.setSharedBuffer(buffer);
+-        }
+-
+-        try (XStreamLock lock = outputStream.lock()) {
+-            outputStream.writeByte((byte)0);
+-            outputStream.setAncillaryFd(fd);
++            if (buffer == null) throw new IOException("Cannot map ALSA shared memory");
++            alsaClient.setSharedBuffer(buffer);
++            try (XStreamLock lock = outputStream.lock()) {
++                outputStream.writeByte((byte)0);
++                outputStream.setAncillaryFd(fd);
++            }
+         }
+         finally {
+-            if (fd >= 0) XConnectorEpoll.closeFd(fd);
++            XConnectorEpoll.closeFd(fd);
+         }
+     }
+ }
+diff --git a/app/src/main/java/com/winlator/xenvironment/components/ALSAServerComponent.java b/app/src/main/java/com/winlator/xenvironment/components/ALSAServerComponent.java
+index dbd54b3..ed3adc8 100644
+--- a/app/src/main/java/com/winlator/xenvironment/components/ALSAServerComponent.java
++++ b/app/src/main/java/com/winlator/xenvironment/components/ALSAServerComponent.java
+@@ -21,7 +21,7 @@ public class ALSAServerComponent extends EnvironmentComponent {
+     public void start() {
+         if (connector != null) return;
+         ALSAClient.assignFramesPerBuffer(environment.getContext());
+-        connector = new XConnectorEpoll(socketConfig, connectionHandler, new ALSARequestHandler());
++        connector = new XConnectorEpoll(socketConfig, connectionHandler, new ALSARequestHandler(environment.getContext()));
+         connector.setMultithreadedClients(true);
+         connector.start();
+     }
