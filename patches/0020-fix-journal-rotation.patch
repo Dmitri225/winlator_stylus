@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@example.invalid>
+Date: Thu, 10 Dec 2026 09:08:58 +0100
+Subject: [PATCH] Keep diagnostic journal rotation within its I/O error
+ contract
+
+---
+ app/src/main/java/com/winlator/core/Diagnostics.java | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/app/src/main/java/com/winlator/core/Diagnostics.java b/app/src/main/java/com/winlator/core/Diagnostics.java
+index b4f5441..16f5671 100644
+--- a/app/src/main/java/com/winlator/core/Diagnostics.java
++++ b/app/src/main/java/com/winlator/core/Diagnostics.java
+@@ -108,13 +108,17 @@ public abstract class Diagnostics {
+         }
+     }
+ 
+-    private static void trimJournal(File file) throws Exception {
++    private static void trimJournal(File file) throws IOException {
+         byte[] keep = new byte[MAX_JOURNAL_BYTES / 2];
+         try (RandomAccessFile raf = new RandomAccessFile(file, "rw")) {
+             raf.seek(raf.length() - keep.length);
+             raf.readFully(keep);
++            int start = 0;
++            while (start < keep.length && keep[start++] != '\n') {
++                // Begin at a complete record so UTF-8 remains decodable.
++            }
+             raf.setLength(0);
+-            raf.write(keep);
++            raf.write(keep, start, keep.length - start);
+         }
+     }
+ 
