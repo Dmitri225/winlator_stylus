@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@example.invalid>
+Date: Thu, 10 Dec 2026 09:12:07 +0100
+Subject: [PATCH] Cancel suspension before foreground drawing or shutdown
+ begins
+
+---
+ .../com/winlator/XServerDisplayActivity.java  | 31 ++++++++++++-------
+ 1 file changed, 19 insertions(+), 12 deletions(-)
+
+diff --git a/app/src/main/java/com/winlator/XServerDisplayActivity.java b/app/src/main/java/com/winlator/XServerDisplayActivity.java
+index 7dc27b5..7b440a9 100644
+--- a/app/src/main/java/com/winlator/XServerDisplayActivity.java
++++ b/app/src/main/java/com/winlator/XServerDisplayActivity.java
+@@ -219,7 +219,7 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
+                         container.putExtra("wincomponents", null);
+                         container.saveData();
+                         afterShutdown = () -> AppUtils.restartActivity(this);
+-                        closingSession = true;
++                        beginClosing();
+                         stopGuestResources();
+                     }
+                     else finish();
+@@ -324,7 +324,7 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
+                 main.post(() -> {
+                     startupPending = false;
+                     if (!closingSession) afterShutdown = this::finish;
+-                    closingSession = true;
++                    beginClosing();
+                     stopGuestResources();
+                 });
+             }
+@@ -373,6 +373,7 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
+     public void onResume() {
+         super.onResume();
+         resumed = true;
++        if (backgroundPolicy != null && !closingSession) backgroundPolicy.setMode(BackgroundGuestPolicy.Mode.FOREGROUND);
+         trace("game screen: onResume requested", false);
+         updateSessionVisibility();
+         if (shutdownComplete && pendingGuestExit != null) showGuestExit();
+@@ -392,11 +393,6 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
+     private void updateSessionVisibility() {
+         if (environment == null || xServerView == null || closingSession) return;
+         boolean hidden = !resumed && !isInPictureInPictureMode();
+-        if (hidden != viewPaused) {
+-            viewPaused = hidden;
+-            if (hidden) xServerView.onPause();
+-            else xServerView.onResume();
+-        }
+         boolean keepRunning = isKeepRunningInBackground();
+         boolean pauseGuest = hidden && !keepRunning;
+         if (backgroundPolicy != null) {
+@@ -411,6 +407,11 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
+             if (pauseGuest) environment.onPause();
+             else environment.onResume();
+         }
++        if (hidden != viewPaused) {
++            viewPaused = hidden;
++            if (hidden) xServerView.onPause();
++            else xServerView.onResume();
++        }
+     }
+ 
+     @Override
+@@ -424,9 +425,9 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
+     @Override
+     protected void onDestroy() {
+         if (isSessionOwner()) {
++            beginClosing();
+             trace("game screen: onDestroy finishing=" + isFinishing()
+                     + " changingConfigurations=" + isChangingConfigurations(), true);
+-            closingSession = true;
+             afterShutdown = null;
+             stopGuestResources();
+         }
+@@ -559,18 +560,24 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
+         Diagnostics.stage(this, sessionId, message, durable);
+     }
+ 
++    private void beginClosing() {
++        closingSession = true;
++        // Reject new suspension signals before logging or waiting for the worker barrier.
++        if (backgroundPolicy != null) backgroundPolicy.setMode(BackgroundGuestPolicy.Mode.FOREGROUND);
++    }
++
+     private void exit(String source) {
+         if (closingSession) return;
+-        closingSession = true;
++        beginClosing();
+         trace("exit begin source=" + source + " resumed=" + resumed, true);
+         afterShutdown = this::restartAfterShutdown;
+         stopGuestResources();
+     }
+ 
+     public void onGameTaskRemoved() {
++        beginClosing();
+         trace("task removed; request coordinated shutdown", true);
+         afterShutdown = this::finishAndRemoveTask;
+-        closingSession = true;
+         if (shutdownComplete) finishAndRemoveTask();
+         else stopGuestResources();
+     }
+@@ -651,7 +658,7 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
+             exit("guest_terminated:" + status);
+             return;
+         }
+-        closingSession = true;
++        beginClosing();
+         pendingGuestExit = status;
+         stopGuestResources();
+     }
+@@ -821,7 +828,7 @@ public class XServerDisplayActivity extends AppCompatActivity implements Navigat
+             trace("session components start end ready=" + ready, false);
+             if (!ready && !closingSession) afterShutdown = this::finish;
+             if (!ready || isDestroyed() || isFinishing() || closingSession) {
+-                closingSession = true;
++                beginClosing();
+                 stopGuestResources();
+             }
+             else updateSessionVisibility();
