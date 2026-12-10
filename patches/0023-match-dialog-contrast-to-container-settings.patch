@@ -1,0 +1,331 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@example.invalid>
+Date: Thu, 10 Dec 2026 10:46:05 +0100
+Subject: [PATCH] Use Winlator theme colors for dialog text and surfaces
+
+---
+ .../contentdialog/GameSavesDialog.java        |  5 +++--
+ .../java/com/winlator/core/Diagnostics.java   | 11 +++++-----
+ app/src/main/res/color/dialog_text_button.xml |  5 +++++
+ app/src/main/res/layout/about_dialog.xml      |  2 +-
+ .../layout/container_storage_info_dialog.xml  |  2 +-
+ app/src/main/res/layout/content_dialog.xml    | 16 +++++++--------
+ app/src/main/res/layout/game_saves_dialog.xml | 18 +++++++++++++----
+ .../main/res/layout/touchpad_help_dialog.xml  |  8 ++++----
+ app/src/main/res/values/styles.xml            | 20 ++++++++++++++++++-
+ 9 files changed, 60 insertions(+), 27 deletions(-)
+ create mode 100644 app/src/main/res/color/dialog_text_button.xml
+
+diff --git a/app/src/main/java/com/winlator/contentdialog/GameSavesDialog.java b/app/src/main/java/com/winlator/contentdialog/GameSavesDialog.java
+index 5f341b8..ee5c557 100644
+--- a/app/src/main/java/com/winlator/contentdialog/GameSavesDialog.java
++++ b/app/src/main/java/com/winlator/contentdialog/GameSavesDialog.java
+@@ -40,7 +40,8 @@ public final class GameSavesDialog {
+     }
+ 
+     public void show() {
+-        View view = LayoutInflater.from(activity).inflate(R.layout.game_saves_dialog, null);
++        AlertDialog.Builder builder = new AlertDialog.Builder(activity);
++        View view = LayoutInflater.from(builder.getContext()).inflate(R.layout.game_saves_dialog, null);
+         EditText source = view.findViewById(R.id.ETGameSaveSource);
+         EditText destination = view.findViewById(R.id.ETGameSaveDestination);
+         EditText extensions = view.findViewById(R.id.ETGameSaveExtensions);
+@@ -48,7 +49,7 @@ public final class GameSavesDialog {
+         destination.setText(container.getExtra(GameSaveTransfer.DESTINATION, GameSaveTransfer.DEFAULT_DESTINATION));
+         extensions.setText(container.getExtra(GameSaveTransfer.EXTENSIONS, GameSaveTransfer.DEFAULT_EXTENSIONS));
+ 
+-        AlertDialog dialog = new AlertDialog.Builder(activity)
++        AlertDialog dialog = builder
+                 .setTitle(R.string.game_saves).setView(view)
+                 .setPositiveButton(R.string.game_saves_copy, null)
+                 .setNeutralButton(R.string.game_saves_share, null)
+diff --git a/app/src/main/java/com/winlator/core/Diagnostics.java b/app/src/main/java/com/winlator/core/Diagnostics.java
+index 16f5671..77fdf51 100644
+--- a/app/src/main/java/com/winlator/core/Diagnostics.java
++++ b/app/src/main/java/com/winlator/core/Diagnostics.java
+@@ -2,7 +2,6 @@ package com.winlator.core;
+ 
+ import android.app.Activity;
+ import android.app.ActivityManager;
+-import android.app.AlertDialog;
+ import android.app.ApplicationExitInfo;
+ import android.app.usage.UsageStatsManager;
+ import android.content.ClipData;
+@@ -24,6 +23,7 @@ import android.util.Log;
+ import android.widget.ScrollView;
+ import android.widget.TextView;
+ 
++import androidx.appcompat.app.AlertDialog;
+ import androidx.core.app.NotificationManagerCompat;
+ import androidx.preference.PreferenceManager;
+ 
+@@ -532,18 +532,19 @@ public abstract class Diagnostics {
+         if (activity.isFinishing() || activity.isDestroyed()
+                 || !PreferenceManager.getDefaultSharedPreferences(activity).getBoolean("show_diagnostics_on_start", true)) return;
+         try {
+-            TextView textView = new TextView(activity);
++            AlertDialog.Builder builder = new AlertDialog.Builder(activity);
++            Context dialogContext = builder.getContext();
++            TextView textView = new TextView(dialogContext);
+             textView.setTypeface(Typeface.MONOSPACE);
+             textView.setTextSize(11);
+             textView.setTextIsSelectable(true);
+             int pad = (int)(12 * activity.getResources().getDisplayMetrics().density);
+             textView.setPadding(pad, pad, pad, pad);
+             textView.setText(text);
+-            ScrollView scrollView = new ScrollView(activity);
++            ScrollView scrollView = new ScrollView(dialogContext);
+             scrollView.addView(textView);
+ 
+-            AlertDialog.Builder builder = new AlertDialog.Builder(activity)
+-                .setTitle("Диагностика")
++            builder.setTitle("Диагностика")
+                 .setView(scrollView)
+                 .setPositiveButton("Закрыть", null)
+                 .setNeutralButton("Копировать", (dialog, which) -> {
+diff --git a/app/src/main/res/color/dialog_text_button.xml b/app/src/main/res/color/dialog_text_button.xml
+new file mode 100644
+index 0000000..ffcf6e7
+--- /dev/null
++++ b/app/src/main/res/color/dialog_text_button.xml
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<selector xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:state_enabled="false" android:color="?attr/colorSecondaryText" />
++    <item android:color="?attr/colorPrimaryText" />
++</selector>
+diff --git a/app/src/main/res/layout/about_dialog.xml b/app/src/main/res/layout/about_dialog.xml
+index 4fd3694..9d56d16 100644
+--- a/app/src/main/res/layout/about_dialog.xml
++++ b/app/src/main/res/layout/about_dialog.xml
+@@ -26,7 +26,7 @@
+                     android:layout_height="wrap_content"
+                     android:textSize="20sp"
+                     android:textStyle="bold"
+-                    android:textColor="?attr/colorPrimaryVariant"
++                    android:textColor="?attr/colorPrimaryText"
+                     android:text="@string/app_name" />
+ 
+                 <TextView
+diff --git a/app/src/main/res/layout/container_storage_info_dialog.xml b/app/src/main/res/layout/container_storage_info_dialog.xml
+index db92d87..80526c3 100644
+--- a/app/src/main/res/layout/container_storage_info_dialog.xml
++++ b/app/src/main/res/layout/container_storage_info_dialog.xml
+@@ -92,7 +92,7 @@
+                 android:layout_height="wrap_content"
+                 android:textSize="12dp"
+                 android:layout_marginTop="8dp"
+-                android:textColor="#bdbdbd"
++                android:textColor="?attr/colorSecondaryText"
+                 android:text="@string/estimated_used_space" />
+         </LinearLayout>
+     </LinearLayout>
+diff --git a/app/src/main/res/layout/content_dialog.xml b/app/src/main/res/layout/content_dialog.xml
+index 1d121a9..89aa136 100644
+--- a/app/src/main/res/layout/content_dialog.xml
++++ b/app/src/main/res/layout/content_dialog.xml
+@@ -23,7 +23,7 @@
+                 android:id="@+id/IVIcon"
+                 android:layout_width="28dp"
+                 android:layout_height="28dp"
+-                app:tint="?attr/colorPrimaryVariant"
++                app:tint="?attr/colorPrimaryText"
+                 android:layout_marginRight="8dp"
+                 android:visibility="gone" />
+ 
+@@ -31,9 +31,7 @@
+                 android:id="@+id/TVTitle"
+                 android:layout_width="wrap_content"
+                 android:layout_height="wrap_content"
+-                android:textColor="?attr/colorPrimaryVariant"
+-                android:textStyle="bold"
+-                android:textSize="18sp" />
++                android:textAppearance="@style/TitleTextAppearance" />
+         </LinearLayout>
+ 
+         <View style="@style/HorizontalLine" />
+@@ -50,7 +48,7 @@
+             android:id="@+id/IVMessageIcon"
+             android:layout_width="50dp"
+             android:layout_height="50dp"
+-            app:tint="?attr/colorPrimaryVariant"
++            app:tint="?attr/colorPrimaryText"
+             android:layout_marginRight="16dp"
+             android:visibility="gone" />
+ 
+@@ -102,7 +100,7 @@
+                 android:layout_width="0dp"
+                 android:layout_height="wrap_content"
+                 android:layout_weight="1"
+-                android:textColor="?attr/colorPrimaryVariant"
++                android:textColor="?attr/colorPrimaryText"
+                 android:textStyle="bold"
+                 android:visibility="gone" />
+ 
+@@ -115,18 +113,18 @@
+                 android:visibility="gone" />
+ 
+             <Button
+-                style="@style/ButtonNeutral"
++                style="@style/DialogTextButton"
+                 android:id="@+id/BTReset"
+                 android:text="@string/reset"
+                 android:visibility="gone" />
+ 
+             <Button
+-                style="@style/ButtonNeutral"
++                style="@style/DialogTextButton"
+                 android:text="@string/cancel"
+                 android:id="@+id/BTCancel" />
+ 
+             <Button
+-                style="@style/ButtonNeutral"
++                style="@style/DialogTextButton"
+                 android:text="@string/ok"
+                 android:id="@+id/BTConfirm" />
+         </LinearLayout>
+diff --git a/app/src/main/res/layout/game_saves_dialog.xml b/app/src/main/res/layout/game_saves_dialog.xml
+index e568c79..f351925 100644
+--- a/app/src/main/res/layout/game_saves_dialog.xml
++++ b/app/src/main/res/layout/game_saves_dialog.xml
+@@ -8,8 +8,11 @@
+         android:orientation="vertical"
+         android:padding="20dp">
+         <TextView
++            style="@style/TextView"
+             android:layout_width="match_parent"
+             android:layout_height="wrap_content"
++            android:layout_marginBottom="4dp"
++            android:textStyle="bold"
+             android:labelFor="@+id/ETGameSaveSource"
+             android:text="@string/game_saves_source" />
+         <EditText
+@@ -19,8 +22,12 @@
+             android:inputType="textVisiblePassword"
+             android:singleLine="true" />
+         <TextView
++            style="@style/TextView"
+             android:layout_width="match_parent"
+             android:layout_height="wrap_content"
++            android:layout_marginBottom="4dp"
++            android:textStyle="bold"
++            android:layout_marginTop="12dp"
+             android:labelFor="@+id/ETGameSaveDestination"
+             android:text="@string/game_saves_destination" />
+         <EditText
+@@ -29,8 +36,12 @@
+             android:inputType="textVisiblePassword"
+             android:singleLine="true" />
+         <TextView
++            style="@style/TextView"
+             android:layout_width="match_parent"
+             android:layout_height="wrap_content"
++            android:layout_marginBottom="4dp"
++            android:textStyle="bold"
++            android:layout_marginTop="12dp"
+             android:labelFor="@+id/ETGameSaveExtensions"
+             android:text="@string/game_saves_extensions" />
+         <EditText
+@@ -39,14 +50,13 @@
+             android:inputType="textVisiblePassword"
+             android:singleLine="true" />
+         <Button
++            style="@style/DialogTextButton"
+             android:id="@+id/BTGameSaveSettings"
+-            android:layout_width="wrap_content"
+-            android:layout_height="wrap_content"
++            android:layout_marginTop="8dp"
+             android:text="@string/game_saves_store_paths" />
+         <Button
++            style="@style/DialogTextButton"
+             android:id="@+id/BTGameSaveRestore"
+-            android:layout_width="wrap_content"
+-            android:layout_height="wrap_content"
+             android:text="@string/game_saves_restore" />
+     </LinearLayout>
+ </ScrollView>
+diff --git a/app/src/main/res/layout/touchpad_help_dialog.xml b/app/src/main/res/layout/touchpad_help_dialog.xml
+index ba8e9a5..f6b5184 100644
+--- a/app/src/main/res/layout/touchpad_help_dialog.xml
++++ b/app/src/main/res/layout/touchpad_help_dialog.xml
+@@ -34,7 +34,7 @@
+                 <TextView
+                     android:layout_width="wrap_content"
+                     android:layout_height="wrap_content"
+-                    android:textColor="#757575"
++                    android:textColor="?attr/colorSecondaryText"
+                     android:text="@string/touchpad_help_mouse_left_click_description" />
+             </LinearLayout>
+         </LinearLayout>
+@@ -66,7 +66,7 @@
+                 <TextView
+                     android:layout_width="wrap_content"
+                     android:layout_height="wrap_content"
+-                    android:textColor="#757575"
++                    android:textColor="?attr/colorSecondaryText"
+                     android:text="@string/touchpad_help_mouse_right_click_description" />
+             </LinearLayout>
+         </LinearLayout>
+@@ -98,7 +98,7 @@
+                 <TextView
+                     android:layout_width="wrap_content"
+                     android:layout_height="wrap_content"
+-                    android:textColor="#757575"
++                    android:textColor="?attr/colorSecondaryText"
+                     android:text="@string/touchpad_help_mouse_scroll_wheel_description" />
+             </LinearLayout>
+         </LinearLayout>
+@@ -130,7 +130,7 @@
+                 <TextView
+                     android:layout_width="wrap_content"
+                     android:layout_height="wrap_content"
+-                    android:textColor="#757575"
++                    android:textColor="?attr/colorSecondaryText"
+                     android:text="@string/touchpad_help_main_menu_description" />
+             </LinearLayout>
+         </LinearLayout>
+diff --git a/app/src/main/res/values/styles.xml b/app/src/main/res/values/styles.xml
+index 54e20eb..49bcb12 100644
+--- a/app/src/main/res/values/styles.xml
++++ b/app/src/main/res/values/styles.xml
+@@ -5,6 +5,7 @@
+         <item name="tabTextColor">?attr/colorSecondaryText</item>
+         <item name="android:windowBackground">?attr/colorPrimarySurface</item>
+         <item name="android:colorBackground">?attr/colorPrimarySurface</item>
++        <item name="alertDialogTheme">@style/AppAlertDialog</item>
+         <item name="android:textViewStyle">@style/TextView</item>
+         <item name="android:checkboxStyle">@style/CheckBox</item>
+         <item name="android:listPopupWindowStyle">@style/ListPopupWindow</item>
+@@ -26,7 +27,7 @@
+         <item name="colorPrimaryDark">#455a64</item>
+         <item name="colorControlNormal">#e0e0e0</item>
+         <item name="colorPrimaryText">#424242</item>
+-        <item name="colorSecondaryText">#757575</item>
++        <item name="colorSecondaryText">#6d6d6d</item>
+         <item name="colorPrimarySurface">#fafafa</item>
+         <item name="colorSecondarySurface">#ffffff</item>
+         <item name="colorPrimaryVariant">#607d8b</item>
+@@ -113,6 +114,23 @@
+     <style name="PopupMenu" parent="@android:style/Widget.PopupMenu">
+         <item name="android:popupBackground">?attr/popupMenuBackground</item>
+     </style>
++    <style name="AppAlertDialog" parent="ThemeOverlay.AppCompat.Dialog.Alert">
++        <item name="android:windowBackground">?attr/popupMenuBackground</item>
++        <item name="android:colorBackground">?attr/colorSecondarySurface</item>
++        <item name="android:colorBackgroundFloating">?attr/colorSecondarySurface</item>
++        <item name="android:textColorPrimary">?attr/colorPrimaryText</item>
++        <item name="android:textColorSecondary">?attr/colorSecondaryText</item>
++        <item name="android:colorAccent">?attr/colorPrimaryText</item>
++        <item name="colorAccent">?attr/colorPrimaryText</item>
++    </style>
++    <style name="DialogTextButton" parent="Widget.AppCompat.Button.Borderless">
++        <item name="android:layout_width">wrap_content</item>
++        <item name="android:layout_height">wrap_content</item>
++        <item name="android:minHeight">48dp</item>
++        <item name="android:textSize">16sp</item>
++        <item name="android:textAllCaps">false</item>
++        <item name="android:textColor">@color/dialog_text_button</item>
++    </style>
+     <style name="ContentDialog" parent="@android:style/Theme.Dialog">
+         <item name="android:windowNoTitle">true</item>
+         <item name="android:windowFullscreen">true</item>
